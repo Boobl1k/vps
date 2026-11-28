@@ -14,6 +14,25 @@ services:
       - default
       - ts-net   # shared network with teamspeak container (teamspeak-docker-compose.yml)
 
+  nginx:
+    image: nginx:alpine
+    container_name: webspeak_nginx
+    ports:
+      - "${HTTPS_PORT:-443}:443"
+    volumes:
+      - ./nginx.conf.template:/etc/nginx/templates/nginx.conf.template:ro
+      - ./cert:/app/cert:ro
+    environment:
+      - WEBSPEAK_DOMAIN=${WEBSPEAK_DOMAIN}
+    command: >
+      /bin/sh -c "envsubst '$$WEBSPEAK_DOMAIN'
+      < /etc/nginx/templates/nginx.conf.template
+      > /etc/nginx/nginx.conf
+      && nginx -g 'daemon off;'"
+    restart: unless-stopped
+    depends_on:
+      - webspeak
+
 volumes:
   webspeak-data:
     name: webspeak-data
