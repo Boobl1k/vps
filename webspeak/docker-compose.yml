@@ -1,6 +1,6 @@
 services:
   webspeak:
-    image: -ghcr.io/echosixhiya/webspeak:latest
+    image: ghcr.io/echosixhiya/webspeak:latest
     container_name: webspeak
     pull_policy: missing
     restart: unless-stopped
