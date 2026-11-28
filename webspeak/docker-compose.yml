@@ -1,0 +1,24 @@
+services:
+  webspeak:
+    image: -ghcr.io/echosixhiya/webspeak:latest
+    container_name: webspeak
+    pull_policy: missing
+    restart: unless-stopped
+    ports:
+      - "3040:3040"            # web UI / admin panel
+      - "3040:3040/udp"        # voice (WebSocket/UDP)
+      - "40000-40099:40000-40099/udp"  # WebRTC UDP range (default in settings)
+    volumes:
+      - webspeak-data:/data
+    networks:
+      - default
+      - ts-net   # shared network with teamspeak container (teamspeak-docker-compose.yml)
+
+volumes:
+  webspeak-data:
+    name: webspeak-data
+
+networks:
+  ts-net:
+    external: true
+    name: ts-net

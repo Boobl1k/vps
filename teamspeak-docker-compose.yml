@@ -12,6 +12,9 @@ services:
       - teamspeak-data:/var/tsserver/
     labels:
       com.centurylinklabs.watchtower.enable: true
+    networks:
+      - default
+      - ts-net   # shared with webspeak container
 
   watchtower:
     image: nickfedor/watchtower
@@ -27,3 +30,7 @@ services:
 volumes:
   teamspeak-data:
     name: teamspeak-data
+
+networks:
+  ts-net:
+    name: ts-net
