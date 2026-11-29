@@ -1,0 +1,28 @@
+services:
+  tsmusicbot:
+    image: ghcr.io/zhangtianyao1/teamspeak-music-bot:latest
+    container_name: tsmusicbot
+    pull_policy: missing
+    restart: unless-stopped
+    # No published ports: the WebUI goes through the shared nginx on proxy-net.
+    # The bot reaches TeamSpeak (teamspeak:9987/udp) over ts-net, and the
+    # webspeak plugin backend reaches the bot API at tsmusicbot:3000 over ts-net.
+    volumes:
+      - tsmusicbot-data:/app/data
+    environment:
+      - NODE_ENV=production
+    networks:
+      - proxy-net   # shared network with the shared nginx
+      - ts-net      # shared network with teamspeak / webspeak containers
+
+volumes:
+  tsmusicbot-data:
+    name: tsmusicbot-data
+
+networks:
+  proxy-net:
+    external: true
+    name: proxy-net
+  ts-net:
+    external: true
+    name: ts-net

@@ -28,6 +28,8 @@ WebSpeak работает в обоих режимах — общий nginx ма
    ничего открывать не нужно. WebRTC UDP (40000-40099) НЕ публикуется; если он
    нужен, это отдельные открытые порты — в этой схеме не используется.
 
+Музыкальный бот + плагин WebSpeak (TSMusicBot WebUI): см. ../tsmusicbot/readme.txt.
+
 update:
   docker compose pull && docker compose up -d
 

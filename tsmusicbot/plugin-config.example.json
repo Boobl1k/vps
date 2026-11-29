@@ -1,0 +1,24 @@
+{
+  "_comment": "Пример настройки плагина community.webspeak-tsmb (https://github.com/Funvvell/webspeak-plugin-tsmb) в WebSpeak: /admin/plugins. ВНИМАНИЕ: направления полей на странице ОБРАТНЫ activate(): serverConfig = приватная конфигурация (baseUrl + apiKey), config = публичная. Этот файл — справка, в WebSpeak поля заполняются в форме плагина.",
+  "serverConfig": {
+    "baseUrl": "http://tsmusicbot:3000",
+    "apiKey": "tsmb_REPLACE_WITH_REAL_KEY_FROM_BOT_WEBUI",
+    "requestTimeoutMs": 8000,
+    "connectTimeoutMs": 4000,
+    "maxResponseBytes": 1048576,
+    "maxCoverBytes": 2097152,
+    "coverAllowedHosts": []
+  },
+  "config": {
+    "botId": "",
+    "botIdByScope": {},
+    "controlPolicy": "everyone",
+    "pollIntervalMs": 2000,
+    "heartbeatMs": 10000,
+    "idleRoomTTLms": 1800000,
+    "locale": "auto"
+  },
+  "_prerequisite": "API Key генерируется в WebUI самого бота (https://TSMB_DOMAIN) под НЕгостевым аккаунтом member/admin (новый member по умолчанию имеет player.control/player.queue и bots:all). Смена пароля аккаунта отзывает все его ключи.",
+  "_network": "baseUrl — адрес, доступный Node-бэкенду плагина внутри контейнера webspeak, а не браузеру. Оба контейнера в сети ts-net, поэтому используется имя сервиса http://tsmusicbot:3000 (НЕ 127.0.0.1 и НЕ публичный домен).",
+  "_blocked": "Плагин намеренно блокирует админ-эндпоинты бота: /api/keys, /api/users, /api/audit, /api/auth/*, /api/spotify/*, запись session, загрузку локальных файлов, управление ботами и запись настроек. Эти действия выполняются только в оригинальном WebUI бота."
+}

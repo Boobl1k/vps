@@ -1,0 +1,33 @@
+# Rendered by tsmusicbot.sh into nginx/conf.d/tsmb.conf (shared nginx).
+# Cert: nginx/certs/tsmb (separate certificate for the TSMusicBot WebUI).
+# Backend reached over the docker network proxy-net — no published ports.
+server {
+    listen 443 ssl;
+    listen 8443 ssl proxy_protocol;
+    http2 on;
+    server_name ${TSMB_DOMAIN};
+
+    ssl_certificate /etc/nginx/certs/tsmb/cert.crt;
+    ssl_certificate_key /etc/nginx/certs/tsmb/key.key;
+
+    location / {
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Port $server_port;
+        proxy_set_header X-Real-IP $remote_addr;
+
+        # long-lived WebSocket (/ws) connections through the proxy
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_buffering off;
+
+        proxy_redirect off;
+        proxy_pass http://tsmusicbot:3000;
+    }
+}
