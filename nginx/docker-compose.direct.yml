@@ -1,0 +1,6 @@
+# Overlay for "direct" mode: no 3x-ui on this host, so nginx owns host 443.
+# Usage: docker compose -f docker-compose.yml -f docker-compose.direct.yml up -d
+services:
+  nginx:
+    ports:
+      - "443:443"

@@ -1,0 +1,6 @@
+.env
+conf.d/
+certs.d/
+certs/
+webroot/
+html/

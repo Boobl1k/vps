@@ -4,40 +4,22 @@ services:
     container_name: webspeak
     pull_policy: missing
     restart: unless-stopped
-    ports:
-      - "3040:3040"            # web UI / admin panel
-      - "3040:3040/udp"        # voice (WebSocket/UDP)
-      - "40000-40099:40000-40099/udp"  # WebRTC UDP range (default in settings)
+    # No published ports: HTTPS/WebSocket voice go through the shared nginx on
+    # proxy-net. Use WebSocket transport (not WebRTC UDP) so no extra ports open.
     volumes:
       - webspeak-data:/data
     networks:
-      - default
-      - ts-net   # shared network with teamspeak container (teamspeak-docker-compose.yml)
-
-  nginx:
-    image: nginx:alpine
-    container_name: webspeak_nginx
-    ports:
-      - "${HTTPS_PORT:-443}:443"
-    volumes:
-      - ./nginx.conf.template:/etc/nginx/templates/nginx.conf.template:ro
-      - ./cert:/app/cert:ro
-    environment:
-      - WEBSPEAK_DOMAIN=${WEBSPEAK_DOMAIN}
-    command: >
-      /bin/sh -c "envsubst '$$WEBSPEAK_DOMAIN'
-      < /etc/nginx/templates/nginx.conf.template
-      > /etc/nginx/nginx.conf
-      && nginx -g 'daemon off;'"
-    restart: unless-stopped
-    depends_on:
-      - webspeak
+      - proxy-net   # shared network with the shared nginx
+      - ts-net      # shared network with teamspeak container
 
 volumes:
   webspeak-data:
     name: webspeak-data
 
 networks:
+  proxy-net:
+    external: true
+    name: proxy-net
   ts-net:
     external: true
     name: ts-net

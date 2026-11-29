@@ -4,31 +4,24 @@ services:
     container_name: 3xui_app
     volumes:
       - ./3x_db:/etc/x-ui/
-      - ./cert:/app/cert
+      # Общий сертификат системы xui для inbound-протоколов, которые терминируют
+      # TLS прямо в xray (Trojan / VLESS-TLS и т.п.), минуя nginx fallback.
+      # Пути внутри контейнера: /app/cert/cert.crt и /app/cert/key.key.
+      - ../nginx/certs/xui:/app/cert:ro
     environment:
       XRAY_VMESS_AEAD_FORCED: "false"
       XUI_ENABLE_FAIL2BAN: "true"
     tty: true
+    # xray (Reality/VLESS) owns host 443 and falls back to shared_nginx:8443
+    # over proxy-net for ordinary HTTPS (admin panel / subscription / others).
     ports:
       - "443:443/tcp"
       - "443:443/udp"
     restart: unless-stopped
-  nginx:
-    image: nginx:alpine
-    container_name: 3xui_nginx
-    network_mode: "service:3xui"
-    volumes:
-      - ./nginx.conf.template:/etc/nginx/templates/nginx.conf.template:ro
-      - ./borscht.html:/usr/share/nginx/html/borscht.html:ro
-      - ./cert:/app/cert
-    environment:
-      - ADMIN_DOMAIN=${ADMIN_DOMAIN}
-      - SUBSCRIPTION_DOMAIN=${SUBSCRIPTION_DOMAIN}
-    command: >
-      /bin/sh -c "envsubst '$$ADMIN_DOMAIN $$SUBSCRIPTION_DOMAIN'
-      < /etc/nginx/templates/nginx.conf.template 
-      > /etc/nginx/nginx.conf 
-      && nginx -g 'daemon off;'"
-    restart: unless-stopped
-    depends_on:
-      - 3xui
+    networks:
+      - proxy-net
+
+networks:
+  proxy-net:
+    external: true
+    name: proxy-net
