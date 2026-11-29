@@ -50,4 +50,3 @@ nginx у каждого сервиса — один общий nginx, котор
   fallback dest = shared_nginx:8443, xver = 1 (PROXY protocol).
   Имя shared_nginx резолвится через общую сеть proxy-net.
 
-chmod +x *.sh при необходимости.
