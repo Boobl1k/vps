@@ -2,7 +2,9 @@ WebSpeak — веб-клиент TeamSpeak в браузере (https://github.c
 Подключается к TeamSpeak из teamspeak-docker-compose.yml через общую docker-сеть ts-net.
 
 HTTPS — через ОБЩИЙ nginx (см. ../nginx/readme.txt), а не свой nginx.
-WebSpeak наружу не публикует порты: nginx ходит к webspeak:3040 по сети proxy-net.
+Страница, сигналинг и WebSocket-fallback: nginx ходит к webspeak:3040 по proxy-net.
+Голос — WebRTC по UDP: публикуется диапазон 40000–40099/udp (маппинг 1:1),
+медиа идёт напрямую браузер <-> сервер, минуя nginx и xray.
 Сертификат отдельный: nginx/certs/webspeak. Выпуск/продление общие (webroot через
 nginx, таймер certbot), порт 80 освобождать не нужно.
 
@@ -24,9 +26,20 @@ WebSpeak работает в обоих режимах — общий nginx ма
 5. open https://${WEBSPEAK_DOMAIN}/admin — login admin/admin, set a new password (12+ chars)
 6. в админке добавь TeamSpeak target: teamspeak:9987 (имя контейнера в сети ts-net;
    так же доступны 9987/tcp и 10011 — ServerQuery).
-7. Голос: используй WebSocket-режим (wss по 443 через nginx) — наружу больше
-   ничего открывать не нужно. WebRTC UDP (40000-40099) НЕ публикуется; если он
-   нужен, это отдельные открытые порты — в этой схеме не используется.
+7. Голос — WebRTC (Opus, низкая задержка; WebSocket через nginx остаётся fallback):
+   а) обнови образ: docker compose pull && docker compose up -d
+      (нужна свежая сборка с настройкой public media address);
+   б) открой UDP 40000–40099 в firewall хоста и security group провайдера
+      (docker пробрасывает порты сам, но ufw/облачный firewall их не пропустит);
+   в) в админке: Servers -> Advanced settings (WebRTC):
+      - UDP start/end: 40000 / 40099 (менять диапазон можно только при выключенном WebRTC);
+      - public media address: публичный IP сервера (без схемы и порта;
+        не домен за Cloudflare) — контейнер за docker NAT, без этого ICE не найдёт медиа;
+      - опционально voice STUN: stun:turn.teamspeak.com:3478;
+      - включи WebRTC и сохрани — применится к новым голосовым подключениям.
+   г) проверка: клиент должен подключиться по WebRTC, а не по fallback;
+      если fallback — смотри UDP-доступность диапазона и public media address.
+   Для клиентов с заблокированным UDP позже можно добавить TURN (Admin -> Voice).
 
 Музыкальный бот + плагин WebSpeak (TSMusicBot WebUI): см. ../tsmusicbot/readme.txt.
 

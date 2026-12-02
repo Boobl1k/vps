@@ -4,8 +4,13 @@ services:
     container_name: webspeak
     pull_policy: missing
     restart: unless-stopped
-    # No published ports: HTTPS/WebSocket voice go through the shared nginx on
-    # proxy-net. Use WebSocket transport (not WebRTC UDP) so no extra ports open.
+    # HTTPS/WebSocket (page, signaling, fallback voice) go through the shared
+    # nginx on proxy-net. WebRTC voice media uses the published UDP range below
+    # and reaches the host directly, bypassing nginx/xray (low latency, Opus).
+    ports:
+      # WebRTC media. Keep the 1:1 mapping: ICE advertises these exact port
+      # numbers on the host public IP (Admin -> Servers -> public media address).
+      - "40000-40099:40000-40099/udp"
     volumes:
       - webspeak-data:/data
     networks:
