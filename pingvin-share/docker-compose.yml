@@ -1,0 +1,20 @@
+services:
+  pingvin-share:
+    image: stonith404/pingvin-share:latest
+    container_name: pingvin-share
+    pull_policy: missing
+    restart: unless-stopped
+    # No published ports: HTTPS goes through the shared nginx on proxy-net.
+    environment:
+      # Behind the shared nginx reverse proxy: trust X-Forwarded-* headers.
+      TRUST_PROXY: "true"
+    volumes:
+      - ./data:/opt/app/backend/data
+      - ./data/images:/opt/app/frontend/public/img
+    networks:
+      - proxy-net   # shared network with the shared nginx
+
+networks:
+  proxy-net:
+    external: true
+    name: proxy-net

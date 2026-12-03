@@ -1,4 +1,4 @@
-Общий nginx для всех сервисов на сервере (3x-ui, WebSpeak, ...).
+Общий nginx для всех сервисов на сервере (3x-ui, WebSpeak, Pingvin Share, ...).
 
 Зачем: у сервисов разные домены, но один IP и один порт 443. Вместо отдельного
 nginx у каждого сервиса — один общий nginx, который маршрутизирует по домену
@@ -11,8 +11,8 @@ nginx у каждого сервиса — один общий nginx, котор
            nginx публикует только 80.
 
 Сети/порты:
-  Общая docker-сеть proxy-net. Бэкенды (панель 3x-ui 2053/2096, WebSpeak 3040)
-  наружу НЕ публикуются — nginx ходит к ним по proxy-net.
+  Общая docker-сеть proxy-net. Бэкенды (панель 3x-ui 2053/2096, WebSpeak 3040,
+  Pingvin Share 3000) наружу НЕ публикуются — nginx ходит к ним по proxy-net.
   Наружу открыты 80 (всегда) и 443 (direct: у nginx; xui: у 3x-ui).
   WebSpeak дополнительно публикует UDP 40000–40099 (WebRTC-медиа, мимо nginx) —
   см. ../webspeak/readme.txt.
@@ -44,7 +44,8 @@ nginx у каждого сервиса — один общий nginx, котор
 
 Первый запуск на сервере:
   1. cp .env.example .env ; выставь MODE (direct или xui)
-  2. запусти .sh нужных сервисов (3x-ui-domain/3x-ui.sh, webspeak/webspeak.sh)
+  2. запусти .sh нужных сервисов (3x-ui-domain/3x-ui.sh, webspeak/webspeak.sh,
+     pingvin-share/pingvin.sh)
      — они сами поднимут общий nginx и выпустят сертификаты.
   Либо вручную: ./nginx.sh && ./cert.sh
 

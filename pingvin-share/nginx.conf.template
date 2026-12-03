@@ -1,0 +1,38 @@
+# Rendered by pingvin.sh into nginx/conf.d/pingvin.conf (shared nginx).
+# Cert: nginx/certs/pingvin (separate certificate for Pingvin Share).
+# Backend reached over the docker network proxy-net — no published ports.
+server {
+    listen 443 ssl;
+    listen 8443 ssl proxy_protocol;
+    http2 on;
+    server_name ${PINGVIN_DOMAIN};
+
+    ssl_certificate /etc/nginx/certs/pingvin/cert.crt;
+    ssl_certificate_key /etc/nginx/certs/pingvin/key.key;
+
+    # File sharing: allow large uploads. 0 = unlimited (the app enforces its own
+    # max share size). Override via MAX_UPLOAD_SIZE in .env (e.g. 2G).
+    client_max_body_size ${MAX_UPLOAD_SIZE};
+
+    location / {
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Port $server_port;
+        proxy_set_header X-Real-IP $remote_addr;
+
+        # Stream large uploads straight to the backend instead of buffering them
+        # to disk first; generous timeouts for big files / slow clients.
+        proxy_request_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+
+        proxy_redirect off;
+        proxy_pass http://pingvin-share:3000;
+    }
+}
