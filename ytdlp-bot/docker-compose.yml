@@ -1,0 +1,16 @@
+services:
+  ytdlp-bot:
+    build: .
+    image: ytdlp-bot:latest
+    container_name: ytdlp-bot
+    pull_policy: missing
+    restart: unless-stopped
+    # No published ports and no shared nginx: the bot only makes outbound
+    # requests to the Telegram Bot API and video sites.
+    environment:
+      - BOT_TOKEN=${BOT_TOKEN}
+      - ALLOWED_USER_IDS=${ALLOWED_USER_IDS:-}
+      - MAX_HEIGHT=${MAX_HEIGHT:-720}
+      - MAX_FILESIZE_MB=${MAX_FILESIZE_MB:-48}
+    volumes:
+      - ./data:/data   # optional cookies.txt for YouTube (see readme.txt)
