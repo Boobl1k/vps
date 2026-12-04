@@ -1,6 +1,7 @@
 """Простой Telegram-бот: скачивает видео через yt-dlp и присылает его в чат."""
 
 import asyncio
+import html
 import logging
 import os
 import re
@@ -9,7 +10,9 @@ import tempfile
 from pathlib import Path
 
 import yt_dlp
-from telegram import Update
+from telegram import ChatMember, Update
+from telegram.constants import ChatType, ParseMode
+from telegram.error import TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -82,9 +85,21 @@ def final_path(info, workdir):
     return max(files, key=lambda p: p.stat().st_size) if files else None
 
 
-def make_caption(title, url):
+def make_caption(title, url, requester=None):
     text = (title or "").strip() or url
-    return text[:CAPTION_LIMIT]
+    if requester:
+        text = text[: max(0, CAPTION_LIMIT - len(requester) - 2)]
+        return f"{html.escape(text)}\n\n{requester}"
+    return html.escape(text)[:CAPTION_LIMIT]
+
+
+def requester_mention(user):
+    """@username, а если его нет — кликабельное имя через tg://user?id=…."""
+    if user is None:
+        return None
+    if user.username:
+        return f"@{user.username}"
+    return user.mention_html()
 
 
 def download_video(url, workdir, max_height, limit_bytes, cookies_file=None,
@@ -159,9 +174,26 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await download_and_send(update, context, url)
 
 
+async def delete_command_message(bot, msg):
+    """Удаляет команду пользователя в группе, если бот — админ с правом удаления."""
+    if msg.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        return
+    try:
+        member = await bot.get_chat_member(msg.chat_id, bot.id)
+        can_delete = member.status == ChatMember.OWNER or (
+            member.status == ChatMember.ADMINISTRATOR and member.can_delete_messages
+        )
+        if can_delete:
+            await msg.delete()
+    except TelegramError as exc:
+        log.warning("could not delete command message in chat %s: %s", msg.chat_id, exc)
+
+
 async def download_and_send(update: Update, context: ContextTypes.DEFAULT_TYPE, url: str):
     msg = update.effective_message
     cfg = context.bot_data
+    is_group = msg.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
+    requester = requester_mention(update.effective_user) if is_group else None
     status = await msg.reply_text("⏳ Скачиваю видео…")
     async with cfg["semaphore"]:
         workdir = tempfile.mkdtemp(prefix="ytdlp-")
@@ -170,16 +202,16 @@ async def download_and_send(update: Update, context: ContextTypes.DEFAULT_TYPE, 
                 download_video, url, workdir, cfg["max_height"], cfg["limit_bytes"], cfg["cookies"]
             )
             await status.edit_text("⬆️ Отправляю в чат…")
-            caption = make_caption(title, url)
+            caption = make_caption(title, url, requester)
             with open(path, "rb") as file:
                 if path.suffix.lower() == ".mp4":
                     await msg.reply_video(
-                        file, caption=caption, supports_streaming=True,
+                        file, caption=caption, parse_mode=ParseMode.HTML, supports_streaming=True,
                         read_timeout=120, write_timeout=300,
                     )
                 else:
                     await msg.reply_document(
-                        file, caption=caption,
+                        file, caption=caption, parse_mode=ParseMode.HTML,
                         read_timeout=120, write_timeout=300,
                     )
             await status.delete()
@@ -191,6 +223,8 @@ async def download_and_send(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         except Exception:
             log.exception("unexpected error for %s", url)
             await status.edit_text("Что-то пошло не так при скачивании. Попробуй другую ссылку или позже.")
+        else:
+            await delete_command_message(context.bot, msg)
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
 

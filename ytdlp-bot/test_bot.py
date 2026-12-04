@@ -5,6 +5,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import yt_dlp
+from telegram import ChatMember, User
+from telegram.constants import ChatType, ParseMode
+from telegram.error import TelegramError
 
 import bot
 from bot import (
@@ -14,6 +17,7 @@ from bot import (
     FileTooLargeError,
     build_opts,
     command_url,
+    delete_command_message,
     download_video,
     ensure_allowed,
     extract_url,
@@ -22,6 +26,7 @@ from bot import (
     is_allowed,
     make_caption,
     parse_allowed_ids,
+    requester_mention,
 )
 
 
@@ -151,6 +156,23 @@ class TestMakeCaption:
         caption = make_caption("t" * 5000, "https://x")
 
         assert len(caption) == CAPTION_LIMIT
+
+    def test_htmlSpecialCharsInTitle_escaped(self):
+        assert make_caption("A < B & C", "https://x") == "A &lt; B &amp; C"
+
+    def test_requester_appendedAfterBlankLine(self):
+        assert make_caption("My video", "https://x", "@ivan") == "My video\n\n@ivan"
+
+    def test_requesterHtmlLink_preservedAsIs(self):
+        mention = '<a href="tg://user?id=123">Ivan</a>'
+
+        assert make_caption("My video", "https://x", mention) == f"My video\n\n{mention}"
+
+    def test_longTitleWithRequester_truncatedToFitLimit(self):
+        caption = make_caption("t" * 5000, "https://x", "@ivan")
+
+        assert len(caption) <= CAPTION_LIMIT
+        assert caption.endswith("\n\n@ivan")
 
 
 def ydl_factory_stub(workdir, sizes):
@@ -387,3 +409,215 @@ class TestHandleMessage:
 
         pipeline.assert_awaited_once_with(update, context, "https://x/v")
         update.effective_message.reply_text.assert_not_awaited()
+
+
+class TestRequesterMention:
+    def test_userWithUsername_returnsAtTag(self):
+        user = User(id=123, first_name="Ivan", is_bot=False, username="ivan")
+
+        assert requester_mention(user) == "@ivan"
+
+    def test_userWithoutUsername_returnsHtmlMention(self):
+        user = User(id=123, first_name="Ivan", last_name="Petrov", is_bot=False)
+
+        assert requester_mention(user) == '<a href="tg://user?id=123">Ivan Petrov</a>'
+
+    def test_nameWithHtmlChars_escapedInMention(self):
+        user = User(id=123, first_name="A<B", is_bot=False)
+
+        assert requester_mention(user) == '<a href="tg://user?id=123">A&lt;B</a>'
+
+    def test_noneUser_returnsNone(self):
+        assert requester_mention(None) is None
+
+
+class TestDeleteCommandMessage:
+    def make_msg(self, chat_type=ChatType.GROUP):
+        msg = MagicMock()
+        msg.chat.type = chat_type
+        msg.chat_id = -100
+        msg.delete = AsyncMock()
+        return msg
+
+    def make_bot(self, member):
+        telegram_bot = MagicMock()
+        telegram_bot.id = 999
+        telegram_bot.get_chat_member = AsyncMock(return_value=member)
+        return telegram_bot
+
+    def test_privateChat_doesNothing(self):
+        msg = self.make_msg(ChatType.PRIVATE)
+        telegram_bot = self.make_bot(MagicMock())
+
+        asyncio.run(delete_command_message(telegram_bot, msg))
+
+        telegram_bot.get_chat_member.assert_not_awaited()
+        msg.delete.assert_not_awaited()
+
+    def test_adminWithDeleteRight_deletesMessage(self):
+        msg = self.make_msg()
+        member = MagicMock(status=ChatMember.ADMINISTRATOR, can_delete_messages=True)
+        telegram_bot = self.make_bot(member)
+
+        asyncio.run(delete_command_message(telegram_bot, msg))
+
+        telegram_bot.get_chat_member.assert_awaited_once_with(-100, 999)
+        msg.delete.assert_awaited_once()
+
+    def test_adminWithoutDeleteRight_keepsMessage(self):
+        msg = self.make_msg()
+        member = MagicMock(status=ChatMember.ADMINISTRATOR, can_delete_messages=False)
+        telegram_bot = self.make_bot(member)
+
+        asyncio.run(delete_command_message(telegram_bot, msg))
+
+        msg.delete.assert_not_awaited()
+
+    def test_owner_deletesMessage(self):
+        msg = self.make_msg()
+        telegram_bot = self.make_bot(MagicMock(status=ChatMember.OWNER))
+
+        asyncio.run(delete_command_message(telegram_bot, msg))
+
+        msg.delete.assert_awaited_once()
+
+    def test_regularMember_keepsMessage(self):
+        msg = self.make_msg()
+        telegram_bot = self.make_bot(MagicMock(status=ChatMember.MEMBER))
+
+        asyncio.run(delete_command_message(telegram_bot, msg))
+
+        msg.delete.assert_not_awaited()
+
+    def test_getChatMemberFails_swallowsError(self):
+        msg = self.make_msg()
+        telegram_bot = self.make_bot(MagicMock())
+        telegram_bot.get_chat_member = AsyncMock(side_effect=TelegramError("boom"))
+
+        asyncio.run(delete_command_message(telegram_bot, msg))
+
+        msg.delete.assert_not_awaited()
+
+    def test_deleteFails_swallowsError(self):
+        msg = self.make_msg()
+        msg.delete = AsyncMock(side_effect=TelegramError("can't delete"))
+        telegram_bot = self.make_bot(MagicMock(status=ChatMember.OWNER))
+
+        asyncio.run(delete_command_message(telegram_bot, msg))
+
+        msg.delete.assert_awaited_once()
+
+
+def make_pipeline_env(tmp_path, monkeypatch, chat_type=ChatType.PRIVATE, user=None,
+                      suffix=".mp4", download_error=None):
+    """Изолированное окружение download_and_send: yt-dlp мокируется, удаление — реальное."""
+    video = tmp_path / f"video{suffix}"
+    video.write_bytes(b"data")
+
+    def fake_download(*args, **kwargs):
+        if download_error is not None:
+            raise download_error
+        return video, "My video"
+
+    monkeypatch.setattr(bot, "download_video", fake_download)
+
+    update = MagicMock()
+    update.effective_user = user
+    msg = update.effective_message
+    msg.chat.type = chat_type
+    msg.chat_id = -100
+    msg.delete = AsyncMock()
+    status = MagicMock()
+    status.edit_text = AsyncMock()
+    status.delete = AsyncMock()
+    msg.reply_text = AsyncMock(return_value=status)
+    msg.reply_video = AsyncMock()
+    msg.reply_document = AsyncMock()
+    context = MagicMock()
+    context.bot_data = {
+        "allowed": frozenset(),
+        "max_height": 720,
+        "limit_bytes": 1000,
+        "cookies": None,
+        "semaphore": asyncio.Semaphore(2),
+    }
+    context.bot.id = 999
+    context.bot.get_chat_member = AsyncMock(
+        return_value=MagicMock(status=ChatMember.ADMINISTRATOR, can_delete_messages=True)
+    )
+    return update, context, msg, status
+
+
+class TestDownloadAndSend:
+    def test_groupWithUsername_addsTagAndDeletesCommand(self, tmp_path, monkeypatch):
+        user = User(id=123, first_name="Ivan", is_bot=False, username="ivan")
+        update, context, msg, status = make_pipeline_env(
+            tmp_path, monkeypatch, chat_type=ChatType.GROUP, user=user)
+
+        asyncio.run(bot.download_and_send(update, context, "https://x/v"))
+
+        msg.reply_video.assert_awaited_once()
+        kwargs = msg.reply_video.await_args.kwargs
+        assert kwargs["caption"] == "My video\n\n@ivan"
+        assert kwargs["parse_mode"] == ParseMode.HTML
+        status.delete.assert_awaited_once()
+        context.bot.get_chat_member.assert_awaited_once_with(-100, 999)
+        msg.delete.assert_awaited_once()
+
+    def test_groupWithoutUsername_addsMentionLink(self, tmp_path, monkeypatch):
+        user = User(id=123, first_name="Ivan", is_bot=False)
+        update, context, msg, status = make_pipeline_env(
+            tmp_path, monkeypatch, chat_type=ChatType.SUPERGROUP, user=user)
+
+        asyncio.run(bot.download_and_send(update, context, "https://x/v"))
+
+        caption = msg.reply_video.await_args.kwargs["caption"]
+        assert caption == 'My video\n\n<a href="tg://user?id=123">Ivan</a>'
+        msg.delete.assert_awaited_once()
+
+    def test_privateChat_noTagAndNoDelete(self, tmp_path, monkeypatch):
+        user = User(id=123, first_name="Ivan", is_bot=False, username="ivan")
+        update, context, msg, status = make_pipeline_env(
+            tmp_path, monkeypatch, chat_type=ChatType.PRIVATE, user=user)
+
+        asyncio.run(bot.download_and_send(update, context, "https://x/v"))
+
+        assert msg.reply_video.await_args.kwargs["caption"] == "My video"
+        context.bot.get_chat_member.assert_not_awaited()
+        msg.delete.assert_not_awaited()
+
+    def test_nonMp4_sentAsDocumentWithHtmlCaption(self, tmp_path, monkeypatch):
+        user = User(id=123, first_name="Ivan", is_bot=False, username="ivan")
+        update, context, msg, status = make_pipeline_env(
+            tmp_path, monkeypatch, chat_type=ChatType.GROUP, user=user, suffix=".mkv")
+
+        asyncio.run(bot.download_and_send(update, context, "https://x/v"))
+
+        msg.reply_video.assert_not_awaited()
+        msg.reply_document.assert_awaited_once()
+        kwargs = msg.reply_document.await_args.kwargs
+        assert kwargs["caption"] == "My video\n\n@ivan"
+        assert kwargs["parse_mode"] == ParseMode.HTML
+        msg.delete.assert_awaited_once()
+
+    def test_downloadError_keepsCommandAndReportsError(self, tmp_path, monkeypatch):
+        update, context, msg, status = make_pipeline_env(
+            tmp_path, monkeypatch, chat_type=ChatType.GROUP,
+            download_error=yt_dlp.utils.DownloadError("boom"))
+
+        asyncio.run(bot.download_and_send(update, context, "https://x/v"))
+
+        msg.reply_video.assert_not_awaited()
+        msg.delete.assert_not_awaited()
+        status.edit_text.assert_awaited_once()
+        assert "Не удалось скачать видео" in status.edit_text.await_args.args[0]
+
+    def test_fileTooLarge_keepsCommand(self, tmp_path, monkeypatch):
+        update, context, msg, status = make_pipeline_env(
+            tmp_path, monkeypatch, chat_type=ChatType.GROUP,
+            download_error=FileTooLargeError("слишком большое"))
+
+        asyncio.run(bot.download_and_send(update, context, "https://x/v"))
+
+        msg.delete.assert_not_awaited()
+        status.edit_text.assert_awaited_once_with("слишком большое")
