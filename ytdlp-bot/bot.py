@@ -19,7 +19,6 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("ytdlp-bot")
 
 URL_RE = re.compile(r"https?://\S+")
-BASE_HEIGHTS = (1080, 720, 480, 360, 240)
 CAPTION_LIMIT = 1024
 # Telegram Bot API принимает файлы до 50 МБ — берём с запасом.
 DEFAULT_LIMIT_MB = 48
@@ -51,10 +50,65 @@ def is_allowed(user_id, allowed):
     return not allowed or user_id in allowed
 
 
-def format_candidates(max_height):
-    """Форматы от лучшего к худшему: при превышении лимита качество снижается."""
-    heights = [h for h in BASE_HEIGHTS if h <= max_height] or [max_height]
+def format_candidates(heights):
+    """Селекторы yt-dlp от лучшего качества к худшему по списку фактических высот."""
     return [f"bv*[height<={h}]+ba/b[height<={h}]/b" for h in heights]
+
+
+def available_heights(info, max_height):
+    """Фактические разрешения видео (по убыванию), не выше max_height."""
+    heights = {
+        f["height"] for f in info.get("formats") or []
+        if f.get("height") and f.get("vcodec") != "none"
+    }
+    return sorted((h for h in heights if h <= max_height), reverse=True)
+
+
+def _fmt_size(fmt):
+    """Размер формата: точный filesize, иначе оценка filesize_approx, иначе None."""
+    return fmt.get("filesize") or fmt.get("filesize_approx")
+
+
+def best_audio_size(info):
+    """Размер лучшего отдельного аудио-формата; 0, если аудио только внутри видео."""
+    sizes = [
+        _fmt_size(f) for f in info.get("formats") or []
+        if f.get("acodec") != "none" and f.get("vcodec") == "none"
+    ]
+    sizes = [s for s in sizes if s]
+    return max(sizes) if sizes else 0
+
+
+def estimate_height_size(info, height, audio_size):
+    """Оценка размера видео+аудио для порога height; None, если размер видео неизвестен."""
+    formats = info.get("formats") or []
+    video_only = [
+        _fmt_size(f) for f in formats
+        if f.get("height") == height and f.get("vcodec") != "none" and f.get("acodec") == "none"
+    ]
+    video_only = [s for s in video_only if s]
+    if video_only:
+        return max(video_only) + audio_size
+    combined = [
+        _fmt_size(f) for f in formats
+        if f.get("height") == height and f.get("vcodec") != "none" and f.get("acodec") != "none"
+    ]
+    combined = [s for s in combined if s]
+    return max(combined) if combined else None
+
+
+def choose_start_index(heights, info, limit_bytes):
+    """Индекс самого высокого качества, которое по оценке влезает в лимит.
+
+    Неизвестный размер (None) не отсекается — такое качество пробуем. Если все
+    оценки больше лимита, начинаем с самого низкого (оценка может быть неточной).
+    """
+    audio_size = best_audio_size(info)
+    for i, height in enumerate(heights):
+        estimate = estimate_height_size(info, height, audio_size)
+        if estimate is None or estimate <= limit_bytes:
+            return i
+    return len(heights) - 1
 
 
 def build_opts(fmt, workdir, cookies_file=None):
@@ -104,9 +158,19 @@ def requester_mention(user):
 
 def download_video(url, workdir, max_height, limit_bytes, cookies_file=None,
                    ydl_factory=yt_dlp.YoutubeDL):
-    """Скачивает видео, снижая качество, пока файл не влезет в limit_bytes."""
+    """Скачивает видео, снижая качество, пока файл не влезет в limit_bytes.
+
+    Сначала читает метаданные (без скачивания): берёт фактические разрешения и
+    оценивает размер, чтобы начать с самого высокого качества, которое влезает.
+    Если оценка неточна или отсутствует — спускается по лесенке, измеряя файл.
+    """
     workdir = Path(workdir)
-    for fmt in format_candidates(max_height):
+    with ydl_factory(build_opts("bv*+ba/b", workdir, cookies_file)) as ydl:
+        meta = ydl.extract_info(url, download=False) or {}
+    heights = available_heights(meta, max_height) or [max_height]
+    candidates = format_candidates(heights)
+    start = choose_start_index(heights, meta, limit_bytes)
+    for fmt in candidates[start:]:
         with ydl_factory(build_opts(fmt, workdir, cookies_file)) as ydl:
             info = ydl.extract_info(url, download=True) or {}
         path = final_path(info, workdir)
@@ -114,7 +178,7 @@ def download_video(url, workdir, max_height, limit_bytes, cookies_file=None,
             raise yt_dlp.utils.DownloadError("yt-dlp did not produce a file")
         size = path.stat().st_size
         if size <= limit_bytes:
-            return path, info.get("title")
+            return path, info.get("title") or meta.get("title")
         log.info("%s is %d bytes (> %d), retrying at lower quality", path.name, size, limit_bytes)
         for leftover in workdir.iterdir():
             leftover.unlink(missing_ok=True)

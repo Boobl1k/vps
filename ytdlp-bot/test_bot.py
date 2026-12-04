@@ -15,11 +15,15 @@ from bot import (
     COMMAND_USAGE,
     PRIVATE_DENIED,
     FileTooLargeError,
+    available_heights,
+    best_audio_size,
     build_opts,
+    choose_start_index,
     command_url,
     delete_command_message,
     download_video,
     ensure_allowed,
+    estimate_height_size,
     extract_url,
     final_path,
     format_candidates,
@@ -76,8 +80,8 @@ class TestIsAllowed:
 
 
 class TestFormatCandidates:
-    def test_default720_descendingFrom720(self):
-        candidates = format_candidates(720)
+    def test_descendingHeights_buildsSelectorPerHeight(self):
+        candidates = format_candidates([720, 480, 360, 240])
 
         assert candidates == [
             "bv*[height<=720]+ba/b[height<=720]/b",
@@ -86,17 +90,158 @@ class TestFormatCandidates:
             "bv*[height<=240]+ba/b[height<=240]/b",
         ]
 
-    def test_max1080_includes1080First(self):
-        assert format_candidates(1080)[0] == "bv*[height<=1080]+ba/b[height<=1080]/b"
+    def test_singleHeight_oneSelector(self):
+        assert format_candidates([1080]) == ["bv*[height<=1080]+ba/b[height<=1080]/b"]
 
-    def test_max360_skipsHigherQualities(self):
-        assert format_candidates(360) == [
-            "bv*[height<=360]+ba/b[height<=360]/b",
-            "bv*[height<=240]+ba/b[height<=240]/b",
-        ]
+    def test_unusualHeight_usesItAsIs(self):
+        assert format_candidates([144]) == ["bv*[height<=144]+ba/b[height<=144]/b"]
 
-    def test_unusualMaxHeight_usesItAsIs(self):
-        assert format_candidates(100) == ["bv*[height<=100]+ba/b[height<=100]/b"]
+    def test_emptyHeights_returnsEmptyList(self):
+        assert format_candidates([]) == []
+
+
+def video_fmt(height, size=None, approx=None, acodec="none"):
+    fmt = {"height": height, "vcodec": "avc1", "acodec": acodec}
+    if size is not None:
+        fmt["filesize"] = size
+    if approx is not None:
+        fmt["filesize_approx"] = approx
+    return fmt
+
+
+def audio_fmt(size=None, approx=None):
+    fmt = {"height": None, "vcodec": "none", "acodec": "mp4a"}
+    if size is not None:
+        fmt["filesize"] = size
+    if approx is not None:
+        fmt["filesize_approx"] = approx
+    return fmt
+
+
+class TestAvailableHeights:
+    def test_mixedFormats_returnsVideoHeightsDescending(self):
+        info = {"formats": [
+            video_fmt(480), audio_fmt(100), video_fmt(1080), video_fmt(720),
+        ]}
+
+        assert available_heights(info, 1080) == [1080, 720, 480]
+
+    def test_maxHeight_capsHigherResolutions(self):
+        info = {"formats": [video_fmt(1440), video_fmt(1080), video_fmt(720), video_fmt(360)]}
+
+        assert available_heights(info, 720) == [720, 360]
+
+    def test_duplicateHeights_deduplicated(self):
+        info = {"formats": [video_fmt(720, 100), video_fmt(720, 200), video_fmt(480)]}
+
+        assert available_heights(info, 720) == [720, 480]
+
+    def test_audioOnlyAndStoryboards_excluded(self):
+        info = {"formats": [
+            audio_fmt(100),
+            {"height": 1080, "vcodec": "none", "acodec": "none"},
+            video_fmt(720),
+        ]}
+
+        assert available_heights(info, 1080) == [720]
+
+    def test_formatsWithoutHeight_ignored(self):
+        info = {"formats": [{"vcodec": "avc1", "acodec": "none"}, video_fmt(480)]}
+
+        assert available_heights(info, 720) == [480]
+
+    def test_noFormats_returnsEmpty(self):
+        assert available_heights({}, 720) == []
+        assert available_heights({"formats": []}, 720) == []
+
+    def test_allHeightsAboveMax_returnsEmpty(self):
+        info = {"formats": [video_fmt(1080), video_fmt(1440)]}
+
+        assert available_heights(info, 720) == []
+
+
+class TestBestAudioSize:
+    def test_audioOnlyFormats_returnsLargest(self):
+        info = {"formats": [audio_fmt(100), audio_fmt(300), video_fmt(720, 5000)]}
+
+        assert best_audio_size(info) == 300
+
+    def test_approxUsedWhenFilesizeMissing(self):
+        info = {"formats": [audio_fmt(approx=250)]}
+
+        assert best_audio_size(info) == 250
+
+    def test_noAudioOnlyFormat_returnsZero(self):
+        info = {"formats": [video_fmt(720, 5000, acodec="mp4a")]}
+
+        assert best_audio_size(info) == 0
+
+    def test_audioWithoutSize_returnsZero(self):
+        info = {"formats": [audio_fmt()]}
+
+        assert best_audio_size(info) == 0
+
+    def test_noFormats_returnsZero(self):
+        assert best_audio_size({}) == 0
+
+
+class TestEstimateHeightSize:
+    def test_videoOnlyPlusAudio_sumsSizes(self):
+        info = {"formats": [video_fmt(720, 800), audio_fmt(200)]}
+
+        assert estimate_height_size(info, 720, 200) == 1000
+
+    def test_multipleVideoFormatsAtHeight_takesLargest(self):
+        info = {"formats": [video_fmt(720, 800), video_fmt(720, 1200), audio_fmt(200)]}
+
+        assert estimate_height_size(info, 720, 200) == 1400
+
+    def test_combinedFormat_audioAlreadyIncluded(self):
+        info = {"formats": [video_fmt(720, 1000, acodec="mp4a"), audio_fmt(200)]}
+
+        assert estimate_height_size(info, 720, 200) == 1000
+
+    def test_approxUsedWhenFilesizeMissing(self):
+        info = {"formats": [video_fmt(720, approx=900), audio_fmt(approx=100)]}
+
+        assert estimate_height_size(info, 720, 100) == 1000
+
+    def test_videoSizeUnknown_returnsNone(self):
+        info = {"formats": [video_fmt(720), audio_fmt(200)]}
+
+        assert estimate_height_size(info, 720, 200) is None
+
+    def test_noFormatAtHeight_returnsNone(self):
+        info = {"formats": [video_fmt(480, 800)]}
+
+        assert estimate_height_size(info, 720, 200) is None
+
+
+class TestChooseStartIndex:
+    def test_allFit_startsAtTop(self):
+        info = {"formats": [video_fmt(720, 800), video_fmt(480, 400), audio_fmt(100)]}
+
+        assert choose_start_index([720, 480], info, 1000) == 0
+
+    def test_topTooBig_startsAtFirstFitting(self):
+        info = {"formats": [video_fmt(720, 5000), video_fmt(480, 400), audio_fmt(100)]}
+
+        assert choose_start_index([720, 480], info, 1000) == 1
+
+    def test_unknownSize_notSkipped(self):
+        info = {"formats": [video_fmt(720), video_fmt(480, 400), audio_fmt(100)]}
+
+        assert choose_start_index([720, 480], info, 1000) == 0
+
+    def test_allTooBig_startsAtLowest(self):
+        info = {"formats": [video_fmt(720, 5000), video_fmt(480, 4000), audio_fmt(100)]}
+
+        assert choose_start_index([720, 480], info, 1000) == 1
+
+    def test_singleHeightTooBig_returnsZero(self):
+        info = {"formats": [video_fmt(720, 5000), audio_fmt(100)]}
+
+        assert choose_start_index([720], info, 1000) == 0
 
 
 class TestBuildOpts:
@@ -175,25 +320,31 @@ class TestMakeCaption:
         assert caption.endswith("\n\n@ivan")
 
 
-def ydl_factory_stub(workdir, sizes):
-    """Фабрика-заглушка yt_dlp.YoutubeDL: на каждый вызов пишет файл заданного размера.
+def ydl_factory_stub(workdir, sizes, formats=None):
+    """Фабрика-заглушка yt_dlp.YoutubeDL.
 
-    sizes — список размеров в байтах по вызовам; None = файл не создан.
+    Вызов с download=False возвращает метаданные форматов (без файла).
+    На каждый вызов с download=True пишет файл заданного размера.
+    sizes — список размеров в байтах по вызовам download=True; None = файл не создан.
     Возвращает (factory, opts_calls) для проверок взаимодействий.
     """
     opts_calls = []
+    download_no = 0
 
     def factory(opts):
         opts_calls.append(opts)
-        call_no = len(opts_calls)
-        size = sizes[call_no - 1]
 
         def extract_info(url, download):
+            nonlocal download_no
+            if not download:
+                return {"title": "Meta", "formats": formats or []}
+            download_no += 1
+            size = sizes[download_no - 1]
             if size is None:
                 return {}
-            path = workdir / f"video{call_no}.mp4"
+            path = workdir / f"video{download_no}.mp4"
             path.write_bytes(b"x" * size)
-            return {"title": f"Video {call_no}", "requested_downloads": [{"filepath": str(path)}]}
+            return {"title": f"Video {download_no}", "requested_downloads": [{"filepath": str(path)}]}
 
         ydl = MagicMock()
         ydl.extract_info.side_effect = extract_info
@@ -207,38 +358,63 @@ def ydl_factory_stub(workdir, sizes):
 
 class TestDownloadVideo:
     def test_happyPath_returnsFileAndTitle(self, tmp_path):
-        factory, opts_calls = ydl_factory_stub(tmp_path, [100])
+        formats = [video_fmt(720, 800), video_fmt(480, 400), audio_fmt(100)]
+        factory, opts_calls = ydl_factory_stub(tmp_path, [100], formats)
 
         path, title = download_video("https://x/v", tmp_path, 720, 1000, ydl_factory=factory)
 
         assert path == tmp_path / "video1.mp4"
         assert title == "Video 1"
-        assert len(opts_calls) == 1
-        assert opts_calls[0]["format"] == "bv*[height<=720]+ba/b[height<=720]/b"
+        assert len(opts_calls) == 2
+        assert opts_calls[1]["format"] == "bv*[height<=720]+ba/b[height<=720]/b"
 
-    def test_firstTooLarge_retriesAtLowerQuality(self, tmp_path):
-        factory, opts_calls = ydl_factory_stub(tmp_path, [2000, 100])
+    def test_preselectSkipsTooBig_downloadsOnlyFittingQuality(self, tmp_path):
+        formats = [video_fmt(720, 5000), video_fmt(480, 400), audio_fmt(100)]
+        factory, opts_calls = ydl_factory_stub(tmp_path, [100], formats)
+
+        path, title = download_video("https://x/v", tmp_path, 720, 1000, ydl_factory=factory)
+
+        assert path == tmp_path / "video1.mp4"
+        assert len(opts_calls) == 2
+        assert opts_calls[1]["format"] == "bv*[height<=480]+ba/b[height<=480]/b"
+
+    def test_estimateWrong_stepsDownToActualFit(self, tmp_path):
+        formats = [video_fmt(720, 800), video_fmt(480, 400), audio_fmt(100)]
+        factory, opts_calls = ydl_factory_stub(tmp_path, [2000, 100], formats)
 
         path, title = download_video("https://x/v", tmp_path, 720, 1000, ydl_factory=factory)
 
         assert path == tmp_path / "video2.mp4"
         assert title == "Video 2"
-        assert len(opts_calls) == 2
-        assert opts_calls[1]["format"] == "bv*[height<=480]+ba/b[height<=480]/b"
+        assert len(opts_calls) == 3
+        assert opts_calls[1]["format"] == "bv*[height<=720]+ba/b[height<=720]/b"
+        assert opts_calls[2]["format"] == "bv*[height<=480]+ba/b[height<=480]/b"
         assert not (tmp_path / "video1.mp4").exists()
 
-    def test_allAttemptsTooLarge_raisesFileTooLargeError(self, tmp_path):
-        attempts = len(format_candidates(720))
-        factory, opts_calls = ydl_factory_stub(tmp_path, [2000] * attempts)
+    def test_noEstimates_triesAllHeightsThenRaises(self, tmp_path):
+        formats = [video_fmt(720), video_fmt(480), video_fmt(360), video_fmt(240)]
+        factory, opts_calls = ydl_factory_stub(tmp_path, [2000] * 4, formats)
 
         with pytest.raises(FileTooLargeError, match="минимальном качестве"):
             download_video("https://x/v", tmp_path, 720, 1000, ydl_factory=factory)
 
-        assert len(opts_calls) == attempts
+        assert len(opts_calls) == 5
+        assert list(tmp_path.iterdir()) == []
+
+    def test_allEstimatesTooBig_triesLowestThenRaises(self, tmp_path):
+        formats = [video_fmt(720, 5000), video_fmt(480, 4000), audio_fmt(100)]
+        factory, opts_calls = ydl_factory_stub(tmp_path, [2000], formats)
+
+        with pytest.raises(FileTooLargeError, match="минимальном качестве"):
+            download_video("https://x/v", tmp_path, 720, 1000, ydl_factory=factory)
+
+        assert len(opts_calls) == 2
+        assert opts_calls[1]["format"] == "bv*[height<=480]+ba/b[height<=480]/b"
         assert list(tmp_path.iterdir()) == []
 
     def test_noFileProduced_raisesDownloadError(self, tmp_path):
-        factory, _ = ydl_factory_stub(tmp_path, [None])
+        formats = [video_fmt(720, 800), audio_fmt(100)]
+        factory, _ = ydl_factory_stub(tmp_path, [None], formats)
 
         with pytest.raises(yt_dlp.utils.DownloadError):
             download_video("https://x/v", tmp_path, 720, 1000, ydl_factory=factory)
@@ -246,11 +422,29 @@ class TestDownloadVideo:
     def test_cookiesPassedToEveryAttempt(self, tmp_path):
         cookies = tmp_path / "cookies.txt"
         cookies.write_text("# Netscape HTTP Cookie File")
-        factory, opts_calls = ydl_factory_stub(tmp_path, [2000, 100])
+        formats = [video_fmt(720, 5000), video_fmt(480, 400), audio_fmt(100)]
+        factory, opts_calls = ydl_factory_stub(tmp_path, [100], formats)
 
         download_video("https://x/v", tmp_path, 720, 1000, cookies_file=cookies, ydl_factory=factory)
 
+        assert len(opts_calls) == 2
         assert all(opts["cookiefile"] == str(cookies) for opts in opts_calls)
+
+    def test_noFormatsMetadata_fallsBackToMaxHeight(self, tmp_path):
+        factory, opts_calls = ydl_factory_stub(tmp_path, [100], formats=[])
+
+        path, _ = download_video("https://x/v", tmp_path, 720, 1000, ydl_factory=factory)
+
+        assert path == tmp_path / "video1.mp4"
+        assert opts_calls[1]["format"] == "bv*[height<=720]+ba/b[height<=720]/b"
+
+    def test_nonStandardResolution_usedFromActualFormats(self, tmp_path):
+        formats = [video_fmt(720, 5000), video_fmt(144, 200), audio_fmt(50)]
+        factory, opts_calls = ydl_factory_stub(tmp_path, [100], formats)
+
+        download_video("https://x/v", tmp_path, 720, 1000, ydl_factory=factory)
+
+        assert opts_calls[1]["format"] == "bv*[height<=144]+ba/b[height<=144]/b"
 
 
 class TestCommandUrl:
