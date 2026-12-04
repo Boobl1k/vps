@@ -1,15 +1,21 @@
 """Unit-тесты логики бота: изолированные, без сети и Telegram (yt-dlp мокируется)."""
 
-from unittest.mock import MagicMock
+import asyncio
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import yt_dlp
 
+import bot
 from bot import (
     CAPTION_LIMIT,
+    COMMAND_USAGE,
+    PRIVATE_DENIED,
     FileTooLargeError,
     build_opts,
+    command_url,
     download_video,
+    ensure_allowed,
     extract_url,
     final_path,
     format_candidates,
@@ -223,3 +229,161 @@ class TestDownloadVideo:
         download_video("https://x/v", tmp_path, 720, 1000, cookies_file=cookies, ydl_factory=factory)
 
         assert all(opts["cookiefile"] == str(cookies) for opts in opts_calls)
+
+
+class TestCommandUrl:
+    def test_urlInArgs_returnsIt(self):
+        assert command_url(["https://x/v"]) == "https://x/v"
+
+    def test_urlAmongArgs_returnsFirstUrl(self):
+        assert command_url(["смотри", "https://x/v", "https://y/v"]) == "https://x/v"
+
+    def test_noArgsWithRepliedUrl_returnsRepliedUrl(self):
+        assert command_url([], "вот https://x/v глянь") == "https://x/v"
+
+    def test_argsTakePriorityOverReply(self):
+        assert command_url(["https://x/v"], "https://y/v") == "https://x/v"
+
+    def test_noUrlAnywhere_returnsNone(self):
+        assert command_url([], "просто текст") is None
+
+    def test_noArgsNoReply_returnsNone(self):
+        assert command_url([]) is None
+
+
+def make_update(user_id=123, text=None, replied=None):
+    update = MagicMock()
+    update.effective_user.id = user_id
+    update.effective_message.text = text
+    update.effective_message.reply_to_message = replied
+    update.effective_message.reply_text = AsyncMock()
+    return update
+
+
+def make_context(args=(), allowed=frozenset()):
+    context = MagicMock()
+    context.args = list(args)
+    context.bot_data = {"allowed": allowed}
+    return context
+
+
+def replied_message(text=None, caption=None):
+    replied = MagicMock()
+    replied.text = text
+    replied.caption = caption
+    return replied
+
+
+class TestEnsureAllowed:
+    def test_emptyAllowlist_allowsAndSaysNothing(self):
+        update = make_update()
+
+        allowed = asyncio.run(ensure_allowed(update, make_context()))
+
+        assert allowed is True
+        update.effective_message.reply_text.assert_not_awaited()
+
+    def test_listedUser_allowed(self):
+        update = make_update(user_id=123)
+
+        allowed = asyncio.run(ensure_allowed(update, make_context(allowed=frozenset({123}))))
+
+        assert allowed is True
+        update.effective_message.reply_text.assert_not_awaited()
+
+    def test_unlistedUser_deniedWithMessage(self):
+        update = make_update(user_id=999)
+
+        allowed = asyncio.run(ensure_allowed(update, make_context(allowed=frozenset({123}))))
+
+        assert allowed is False
+        update.effective_message.reply_text.assert_awaited_once_with(PRIVATE_DENIED)
+
+
+class TestDownloadCommand:
+    def test_unlistedUser_deniedWithoutDownload(self, monkeypatch):
+        pipeline = AsyncMock()
+        monkeypatch.setattr(bot, "download_and_send", pipeline)
+        update = make_update(user_id=999)
+        context = make_context(args=["https://x/v"], allowed=frozenset({123}))
+
+        asyncio.run(bot.download_command(update, context))
+
+        update.effective_message.reply_text.assert_awaited_once_with(PRIVATE_DENIED)
+        pipeline.assert_not_awaited()
+
+    def test_noUrl_repliesUsage(self, monkeypatch):
+        pipeline = AsyncMock()
+        monkeypatch.setattr(bot, "download_and_send", pipeline)
+        update = make_update()
+
+        asyncio.run(bot.download_command(update, make_context()))
+
+        update.effective_message.reply_text.assert_awaited_once_with(COMMAND_USAGE)
+        pipeline.assert_not_awaited()
+
+    def test_urlInArgs_startsDownload(self, monkeypatch):
+        pipeline = AsyncMock()
+        monkeypatch.setattr(bot, "download_and_send", pipeline)
+        update = make_update()
+        context = make_context(args=["https://x/v"])
+
+        asyncio.run(bot.download_command(update, context))
+
+        pipeline.assert_awaited_once_with(update, context, "https://x/v")
+        update.effective_message.reply_text.assert_not_awaited()
+
+    def test_replyWithLink_startsDownload(self, monkeypatch):
+        pipeline = AsyncMock()
+        monkeypatch.setattr(bot, "download_and_send", pipeline)
+        update = make_update(replied=replied_message(text="глянь https://x/v"))
+        context = make_context()
+
+        asyncio.run(bot.download_command(update, context))
+
+        pipeline.assert_awaited_once_with(update, context, "https://x/v")
+
+    def test_replyWithCaptionLink_startsDownload(self, monkeypatch):
+        pipeline = AsyncMock()
+        monkeypatch.setattr(bot, "download_and_send", pipeline)
+        update = make_update(replied=replied_message(caption="https://x/v"))
+        context = make_context()
+
+        asyncio.run(bot.download_command(update, context))
+
+        pipeline.assert_awaited_once_with(update, context, "https://x/v")
+
+
+class TestHandleMessage:
+    def test_unlistedUser_deniedWithoutDownload(self, monkeypatch):
+        pipeline = AsyncMock()
+        monkeypatch.setattr(bot, "download_and_send", pipeline)
+        update = make_update(user_id=999, text="https://x/v")
+        context = make_context(allowed=frozenset({123}))
+
+        asyncio.run(bot.handle_message(update, context))
+
+        update.effective_message.reply_text.assert_awaited_once_with(PRIVATE_DENIED)
+        pipeline.assert_not_awaited()
+
+    def test_noUrl_repliesHint(self, monkeypatch):
+        pipeline = AsyncMock()
+        monkeypatch.setattr(bot, "download_and_send", pipeline)
+        update = make_update(text="привет")
+
+        asyncio.run(bot.handle_message(update, make_context()))
+
+        update.effective_message.reply_text.assert_awaited_once()
+        assert "Пришли ссылку" in update.effective_message.reply_text.await_args.args[0]
+        pipeline.assert_not_awaited()
+
+    def test_url_startsDownload(self, monkeypatch):
+        pipeline = AsyncMock()
+        monkeypatch.setattr(bot, "download_and_send", pipeline)
+        update = make_update(text="https://x/v")
+        context = make_context()
+
+        asyncio.run(bot.handle_message(update, context))
+
+        pipeline.assert_awaited_once_with(update, context, "https://x/v")
+        update.effective_message.reply_text.assert_not_awaited()

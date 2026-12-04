@@ -112,26 +112,56 @@ def download_video(url, workdir, max_height, limit_bytes, cookies_file=None,
 HELP = (
     "Пришли ссылку на видео (YouTube и другие сайты, которые поддерживает yt-dlp) — "
     "я скачаю его и пришлю в чат.\n\n"
+    "В группе: /dl <ссылка> (или ответь /dl на сообщение со ссылкой).\n\n"
     "Telegram принимает файлы до 50 МБ, поэтому качество может быть снижено автоматически."
 )
+PRIVATE_DENIED = "Этот бот приватный: доступ только для разрешённых пользователей."
+COMMAND_USAGE = "Использование: /dl <ссылка на видео> (или ответь /dl на сообщение со ссылкой)."
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(HELP)
 
 
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.effective_message
+async def ensure_allowed(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     user = update.effective_user
-    cfg = context.bot_data
-    if not is_allowed(user.id if user else None, cfg["allowed"]):
-        await msg.reply_text("Этот бот приватный: доступ только для разрешённых пользователей.")
+    if is_allowed(user.id if user else None, context.bot_data["allowed"]):
+        return True
+    await update.effective_message.reply_text(PRIVATE_DENIED)
+    return False
+
+
+def command_url(args, replied_text=None):
+    """Ссылка из аргументов команды, иначе — из сообщения, на которое ответили."""
+    return extract_url(" ".join(args)) or extract_url(replied_text)
+
+
+async def download_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await ensure_allowed(update, context):
         return
+    msg = update.effective_message
+    replied = msg.reply_to_message
+    url = command_url(context.args, (replied.text or replied.caption) if replied else None)
+    if not url:
+        await msg.reply_text(COMMAND_USAGE)
+        return
+    await download_and_send(update, context, url)
+
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await ensure_allowed(update, context):
+        return
+    msg = update.effective_message
     url = extract_url(msg.text)
     if not url:
         await msg.reply_text("Пришли ссылку на видео, например https://www.youtube.com/watch?v=...")
         return
+    await download_and_send(update, context, url)
 
+
+async def download_and_send(update: Update, context: ContextTypes.DEFAULT_TYPE, url: str):
+    msg = update.effective_message
+    cfg = context.bot_data
     status = await msg.reply_text("⏳ Скачиваю видео…")
     async with cfg["semaphore"]:
         workdir = tempfile.mkdtemp(prefix="ytdlp-")
@@ -194,7 +224,10 @@ def main():
         semaphore=asyncio.Semaphore(MAX_PARALLEL_JOBS),
     )
     app.add_handler(CommandHandler(["start", "help"], start))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    app.add_handler(CommandHandler(["dl", "download"], download_command))
+    # В группах скачивание только по команде (privacy mode бота включён по умолчанию),
+    # обычные ссылки принимаются лишь в личном чате.
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, handle_message))
 
     log.info(
         "bot started (allowed=%s, max_height=%dp, limit=%dMB, cookies=%s)",
