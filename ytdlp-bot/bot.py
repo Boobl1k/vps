@@ -322,13 +322,93 @@ def generate_media(video_path, poster_path, preview_path, run=subprocess.run):
             log.warning("preview generation failed (%s): %s", Path(cmd[-1]).name, exc)
 
 
+YOUTUBE_ID_RE = re.compile(r"[A-Za-z0-9_-]{11}")
+# Базовые трекинговые параметры, не влияющие на контент ролика.
+TRACKING_KEYS = {"si", "feature", "pp", "ref", "gclid", "fbclid", "mc_cid", "mc_eid", "ab_param"}
+
+
+def _bare_host(host):
+    return host.lower().rstrip(".").removeprefix("www.")
+
+
+def _is_youtube(host):
+    bare = _bare_host(host)
+    return bare.endswith("youtube.com") or bare.endswith("youtube-nocookie.com") or bare.endswith("youtu.be")
+
+
+def _youtube_id(host, path, query):
+    """ID ролика с любого youtube-URL: watch, youtu.be, shorts, embed, live, /v/."""
+    if not _is_youtube(host):
+        return None
+    if _bare_host(host).endswith("youtu.be"):
+        candidate = path.strip("/").split("/")[0]
+    else:
+        candidate = urllib.parse.parse_qs(query).get("v", [""])[0]
+        if not candidate:
+            match = re.match(r"^/(shorts|embed|live|v)/([A-Za-z0-9_-]+)", path)
+            candidate = match.group(2) if match else ""
+    return candidate if YOUTUBE_ID_RE.fullmatch(candidate) else None
+
+
+def normalize_url(url):
+    """Ключ кэша: без фрагмента и трекинга, хост/порт/слэши каноничны,
+    все ссылки на один ролик YouTube сводятся к watch?v=ID. Пустой/битый input
+    возвращается как есть — сравнение тогда будет точным."""
+    try:
+        parsed = urllib.parse.urlsplit((url or "").strip())
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        return url
+    if not parsed.scheme or not host:
+        return url
+    video_id = _youtube_id(host, parsed.path, parsed.query)
+    if video_id:
+        return f"https://www.youtube.com/watch?v={video_id}"
+    netloc = host if port in (None, 80, 443) else f"{host}:{port}"
+    path = parsed.path.rstrip("/") or "/"
+    pairs = [
+        (k, v) for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        if k.lower() not in TRACKING_KEYS and not k.lower().startswith("utm_")
+    ]
+    return urllib.parse.urlunsplit(
+        (parsed.scheme.lower(), netloc, path, urllib.parse.urlencode(sorted(pairs)), "")
+    )
+
+
+def find_cached(download_dir, key):
+    """Есть ли в хранилище запись с этим нормализованным URL.
+
+    Возвращает (token, entry, ready) или None. Повторный /dlf той же ссылки
+    отдаёт уже созданную вечную ссылку вместо повторной загрузки; ready=False
+    — файл вытеснен, но ссылка рабочая: докачает её при открытии.
+    """
+    if not key:
+        return None
+    with STORAGE_LOCK:
+        index = load_manifest(manifest_path_of(download_dir))
+    best = None
+    for token, entry in index.items():
+        entry_key = entry.get("key") or normalize_url(entry.get("url", ""))
+        if entry_key == key and (
+            best is None or entry.get("created", 0) > best[1].get("created", 0)
+        ):
+            best = (token, entry)
+    if best is None:
+        return None
+    ready = (Path(download_dir) / best[1]["filename"]).is_file()
+    return best[0], best[1], ready
+
+
 def store_video(url, download_dir, max_height, limit_bytes, cookies_file=None,
-                token=None, storage_limit_bytes=None, ydl_factory=yt_dlp.YoutubeDL):
+                token=None, storage_limit_bytes=None, ydl_factory=yt_dlp.YoutubeDL,
+                cache_key=None):
     """Скачивает видео в хранилище ссылок; возвращает (token, entry).
 
     token=null — создаётся новый; для перескачки по существующей ссылке
-    передаётся старый токен, чтобы ссылка не менялась. После записи —
-    генерация постера/клипа для превью и вытеснение старых файлов.
+    передаётся старый токен, чтобы ссылка не менялась. cache_key — ключ
+    кэша (normalize_url), по нему повторные /dlf находят эту запись.
+    После записи — генерация постера/клипа для превью и вытеснение старых файлов.
     """
     download_dir = Path(download_dir)
     download_dir.mkdir(parents=True, exist_ok=True)
@@ -342,6 +422,7 @@ def store_video(url, download_dir, max_height, limit_bytes, cookies_file=None,
         poster, preview = preview_names(token)
         entry = {
             "url": url,
+            "key": cache_key or normalize_url(url),
             "title": title,
             "filename": token + path.suffix.lower(),
             "size": path.stat().st_size,
@@ -711,7 +792,7 @@ async def download_and_send(update: Update, context: ContextTypes.DEFAULT_TYPE, 
             shutil.rmtree(workdir, ignore_errors=True)
 
 
-def link_message(base_url, token, entry):
+def link_message(base_url, token, entry, note=None):
     """HTML-текст ответа: ссылка на страницу с превью + размер + про вечность."""
     title = html.escape((entry.get("title") or "видео").strip() or "видео")
     size_mb = max(1, round(entry["size"] / (1024 * 1024)))
@@ -720,6 +801,7 @@ def link_message(base_url, token, entry):
         f'🔗 <a href="{href}">{title}</a>\n'
         f"{size_mb} МБ · ссылка вечная: если файл вытеснят более новые загрузки, "
         "при открытии он скачается заново."
+        + (f"\n{note}" if note else "")
     )
 
 
@@ -741,13 +823,26 @@ async def download_and_link(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     if not cfg.get("base_url"):
         await msg.reply_text(LINK_DISABLED)
         return
-    status = await msg.reply_text("⏳ Скачиваю видео в максимальном качестве…")
+    status = await msg.reply_text("⏳ Проверяю кэш…")
     async with cfg["semaphore"]:
         try:
-            token, entry = await asyncio.to_thread(
-                store_video, url, cfg["download_dir"], cfg["link_max_height"],
-                cfg["link_limit_bytes"], cfg["cookies"], None, cfg["storage_limit_bytes"],
-            )
+            cache_key = normalize_url(url)
+            cached = await asyncio.to_thread(find_cached, cfg["download_dir"], cache_key)
+            if cached:
+                token, entry, ready = cached
+                note = ("⚡ Из кэша — этот ролик уже скачивался, ссылка та же."
+                        if ready else
+                        "⚡ Ссылка уже создавалась, но файл вытеснен новыми загрузками — "
+                        "докачается при открытии.")
+                text = link_message(cfg["base_url"], token, entry, note)
+            else:
+                await status.edit_text("⏳ Скачиваю видео в максимальном качестве…")
+                token, entry = await asyncio.to_thread(
+                    store_video, url, cfg["download_dir"], cfg["link_max_height"],
+                    cfg["link_limit_bytes"], cfg["cookies"], None, cfg["storage_limit_bytes"],
+                    yt_dlp.YoutubeDL, cache_key,
+                )
+                text = link_message(cfg["base_url"], token, entry)
         except yt_dlp.utils.DownloadError as exc:
             log.warning("link download failed for %s: %s", url, exc)
             await status.edit_text(f"Не удалось скачать видео: {str(exc)[:300]}")
@@ -757,9 +852,7 @@ async def download_and_link(update: Update, context: ContextTypes.DEFAULT_TYPE, 
             log.exception("unexpected error for %s", url)
             await status.edit_text("Что-то пошло не так при скачивании. Попробуй другую ссылку или позже.")
         else:
-            await status.edit_text(
-                link_message(cfg["base_url"], token, entry), parse_mode=ParseMode.HTML
-            )
+            await status.edit_text(text, parse_mode=ParseMode.HTML)
             await delete_command_message(context.bot, msg)
 
 

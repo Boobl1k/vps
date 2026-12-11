@@ -34,6 +34,7 @@ from bot import (
     extract_url,
     final_path,
     format_candidates,
+    find_cached,
     generate_media,
     handle_asset,
     handle_page,
@@ -43,6 +44,7 @@ from bot import (
     make_caption,
     make_token,
     manifest_path_of,
+    normalize_url,
     parse_allowed_ids,
     parse_range,
     preview_names,
@@ -1040,6 +1042,23 @@ class TestStoreVideo:
 
         assert list((tmp_path / "dl").iterdir()) == []
 
+    def test_cacheKey_derivedAndStored(self, tmp_path, monkeypatch):
+        download, _ = fake_downloader()
+        monkeypatch.setattr(bot, "download_video", download)
+
+        _, entry = store_video("https://youtu.be/dQw4w9WgXcQ?si=x", tmp_path / "dl", 1080, 10**9)
+
+        assert entry["key"] == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        assert entry["url"] == "https://youtu.be/dQw4w9WgXcQ?si=x"
+
+    def test_explicitCacheKey_wins(self, tmp_path, monkeypatch):
+        download, _ = fake_downloader()
+        monkeypatch.setattr(bot, "download_video", download)
+
+        _, entry = store_video("https://x/v", tmp_path / "dl", 1080, 10**9, cache_key="kustom")
+
+        assert entry["key"] == "kustom"
+
     def test_generatedMedia_recordedInEntry(self, tmp_path, monkeypatch):
         storage = tmp_path / "dl"
 
@@ -1447,6 +1466,14 @@ class TestLinkMessage:
 
         assert '<a href="https://x/dl/tok1">Видео &amp; &lt;b&gt;</a>' in text
         assert "5 МБ" in text
+        assert "⚡" not in text
+
+    def test_note_appendedOnNewLine(self):
+        entry = {"title": "t", "size": 1024, "filename": "tok1.mp4"}
+
+        text = link_message("https://x/dl", "tok1", entry, note="⚡ Из кэша")
+
+        assert text.endswith("\n⚡ Из кэша")
 
     def test_trailingSlashInBaseUrl_normalized(self):
         entry = {"title": "t", "size": 1024, "filename": "tok1.mp4"}
@@ -1457,6 +1484,125 @@ class TestLinkMessage:
         entry = {"size": 1024, "filename": "tok1.mp4"}
 
         assert ">видео<" in link_message("https://x/dl", "tok1", entry)
+
+
+class TestNormalizeUrl:
+    YOUTUBE = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+
+    def test_watchVariants_allCollapseToCanonical(self):
+        variants = [
+            "https://youtu.be/dQw4w9WgXcQ",
+            "https://youtu.be/dQw4w9WgXcQ/?si=xyz",
+            "https://m.youtube.com/watch?v=dQw4w9WgXcQ&feature=share",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDabc&t=100",
+            "https://www.youtube.com/shorts/dQw4w9WgXcQ",
+            "https://youtube.com/embed/dQw4w9WgXcQ?start=10",
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://www.youtube.com/live/dQw4w9WgXcQ",
+            "https://m.youtube-nocookie.com/embed/dQw4w9WgXcQ",
+        ]
+
+        assert [normalize_url(v) for v in variants] == [self.YOUTUBE] * len(variants)
+
+    def test_differentVideoIds_differentKeys(self):
+        assert normalize_url("https://youtu.be/aaaaaaaaaaa") != \
+            normalize_url("https://youtu.be/bbbbbbbbbbb")
+
+    def test_youtubeNotVideoUrl_genericRules(self):
+        assert normalize_url("https://www.youtube.com/@chan/videos?si=x") == \
+            "https://www.youtube.com/@chan/videos"
+
+    def test_trackingAndFragment_stripped(self):
+        assert normalize_url("https://Site.ru/Video/?utm_source=x&b=2&a=1#frag") == \
+            "https://site.ru/Video?a=1&b=2"
+
+    def test_paramOrderInsensitive(self):
+        assert normalize_url("https://x/v?a=1&b=2") == normalize_url("https://x/v?b=2&a=1")
+
+    def test_defaultPortsAndSlashes_dropped(self):
+        assert normalize_url("https://host:443/v/") == "https://host/v"
+        assert normalize_url("http://host:80/v") == "http://host/v"
+
+    def test_customPort_preserved(self):
+        assert normalize_url("http://host:8080/v/") == "http://host:8080/v"
+
+    def test_pathCasePreserved(self):
+        assert normalize_url("https://x/Video").endswith("/Video")
+
+    def test_malformedInput_returnedAsIs(self):
+        assert normalize_url("просто текст") == "просто текст"
+        assert normalize_url("") == ""
+        assert normalize_url(None) is None
+        assert normalize_url("https://host:not-a-port/v") == "https://host:not-a-port/v"
+
+
+class TestFindCached:
+    def test_noManifest_returnsNone(self, tmp_path):
+        assert find_cached(tmp_path, "https://x/v") is None
+
+    def test_emptyUrl_returnsNone(self, tmp_path):
+        save_manifest(manifest_path_of(tmp_path),
+                      {"tok1": {"url": "https://x/v", "filename": "tok1.mp4", "created": 1}})
+
+        assert find_cached(tmp_path, "") is None
+
+    def test_otherUrl_returnsNone(self, tmp_path):
+        save_manifest(manifest_path_of(tmp_path),
+                      {"tok1": {"url": "https://x/v", "filename": "tok1.mp4", "created": 1}})
+
+        assert find_cached(tmp_path, "https://x/other") is None
+
+    def test_urlPresent_returnsTokenAndReady(self, tmp_path):
+        save_manifest(manifest_path_of(tmp_path),
+                      {"tok1": {"url": "https://x/v", "title": "t", "size": 10,
+                                "filename": "tok1.mp4", "created": 1}})
+        (tmp_path / "tok1.mp4").write_bytes(b"x" * 10)
+
+        token, entry, ready = find_cached(tmp_path, "https://x/v")
+
+        assert token == "tok1"
+        assert entry["filename"] == "tok1.mp4"
+        assert ready is True
+
+    def test_evictedFile_returnsNotReady(self, tmp_path):
+        save_manifest(manifest_path_of(tmp_path),
+                      {"tok1": {"url": "https://x/v", "filename": "tok1.mp4", "created": 1}})
+
+        _, _, ready = find_cached(tmp_path, "https://x/v")
+
+        assert ready is False
+
+    def test_duplicateUrls_prefersNewest(self, tmp_path):
+        save_manifest(manifest_path_of(tmp_path), {
+            "old": {"url": "https://x/v", "filename": "old.mp4", "created": 1},
+            "new": {"url": "https://x/v", "filename": "new.mp4", "created": 5},
+        })
+
+        token, _, _ = find_cached(tmp_path, "https://x/v")
+
+        assert token == "new"
+
+    def test_canonicalKey_matchesLegacyEntryWithoutKeyField(self, tmp_path):
+        # старые записи без поля key: сравнение по normalize_url(url)
+        save_manifest(manifest_path_of(tmp_path), {"tok1": {
+            "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ&feature=share",
+            "filename": "tok1.mp4", "created": 1,
+        }})
+
+        token, _, _ = find_cached(tmp_path, normalize_url("https://youtu.be/dQw4w9WgXcQ"))
+
+        assert token == "tok1"
+
+    def test_keyFieldWinsOverRawUrlField(self, tmp_path):
+        save_manifest(manifest_path_of(tmp_path), {"tok1": {
+            "url": "https://youtu.be/dQw4w9WgXcQ?si=x",
+            "key": normalize_url("https://youtu.be/dQw4w9WgXcQ?si=x"),
+            "filename": "tok1.mp4", "created": 1,
+        }})
+
+        token, _, _ = find_cached(tmp_path, "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+
+        assert token == "tok1"
 
 
 def make_link_env(tmp_path, monkeypatch, chat_type=ChatType.PRIVATE, user=None,
@@ -1582,7 +1728,7 @@ class TestDownloadAndLink:
 
         asyncio.run(bot.download_and_link(update, context, "https://x/v"))
 
-        status.edit_text.assert_awaited_once_with("не влезет")
+        assert status.edit_text.await_args.args[0] == "не влезет"
 
     def test_groupWithDeleteRights_removesCommandMessage(self, tmp_path, monkeypatch):
         user = User(id=123, first_name="Ivan", is_bot=False, username="ivan")
@@ -1600,3 +1746,52 @@ class TestDownloadAndLink:
 
         context.bot.get_chat_member.assert_not_awaited()
         msg.delete.assert_not_awaited()
+
+    def test_cacheHit_reusesLinkWithoutRedownload(self, tmp_path, monkeypatch):
+        update, context, msg, status, stored = make_link_env(tmp_path, monkeypatch)
+        storage = tmp_path / "dl"
+        storage.mkdir()
+        save_manifest(manifest_path_of(storage), {"tok1": {
+            "url": "https://x/v", "title": "My video", "filename": "tok1.mp4",
+            "size": 1024, "created": 1,
+        }})
+        (storage / "tok1.mp4").write_bytes(b"x" * 1024)
+
+        asyncio.run(bot.download_and_link(update, context, "https://x/v"))
+
+        assert stored == []
+        text = status.edit_text.await_args.args[0]
+        assert 'href="https://x/dl/tok1"' in text
+        assert "Из кэша" in text
+
+    def test_cacheHitEvicted_mentionsQueuedRedownload(self, tmp_path, monkeypatch):
+        update, context, msg, status, stored = make_link_env(tmp_path, monkeypatch)
+        storage = tmp_path / "dl"
+        storage.mkdir()
+        save_manifest(manifest_path_of(storage), {"tok1": {
+            "url": "https://x/v", "title": "My video", "filename": "tok1.mp4",
+            "size": 1024, "created": 1,
+        }})  # файл вытеснен
+
+        asyncio.run(bot.download_and_link(update, context, "https://x/v"))
+
+        assert stored == []
+        assert "докачается при открытии" in status.edit_text.await_args.args[0]
+
+    def test_cacheHit_youtubeVariantLink(self, tmp_path, monkeypatch):
+        update, context, msg, status, stored = make_link_env(tmp_path, monkeypatch)
+        storage = tmp_path / "dl"
+        storage.mkdir()
+        save_manifest(manifest_path_of(storage), {"tok1": {
+            "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "key": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "title": "My video", "filename": "tok1.mp4", "size": 1024, "created": 1,
+        }})
+        (storage / "tok1.mp4").write_bytes(b"x" * 1024)
+
+        asyncio.run(bot.download_and_link(update, context, "https://youtu.be/dQw4w9WgXcQ?si=abc"))
+
+        assert stored == []
+        text = status.edit_text.await_args.args[0]
+        assert "Из кэша" in text
+        assert 'href="https://x/dl/tok1"' in text
