@@ -1213,11 +1213,12 @@ def link_app(tmp_path, **overrides):
     return {"cfg": link_cfg(tmp_path, **overrides), "busy": set()}
 
 
-def link_request(app, token="tok1234567890", name=None, headers=None, method="GET"):
+def link_request(app, token="tok1234567890", name=None, headers=None, method="GET", query=None):
     request = MagicMock()
     request.method = method
     request.match_info = {"token": token, "name": name}
     request.headers = headers or {}
+    request.query = query or {}
     request.app = app
     return request
 
@@ -1245,8 +1246,8 @@ class TestHandlePage:
         assert 'content="https://x/dl/tok1234567890/tok1234567890.jpg"' in response.text
         assert 'content="https://x/dl/tok1234567890/tok1234567890.preview.mp4"' in response.text
         assert '<meta property="og:video:type" content="video/mp4">' in response.text
-        assert "<video controls" in response.text
-        assert 'href="https://x/dl/tok1234567890/file"' in response.text
+        assert f'<video controls preload="metadata" poster="https://x/dl/tok1234567890/tok1234567890.jpg" src="https://x/dl/tok1234567890/file"></video>' in response.text
+        assert 'href="https://x/dl/tok1234567890/file?download=1"' in response.text
 
     def test_evictedFile_schedulesRedownloadAndAutoRefresh(self, tmp_path, monkeypatch):
         scheduled = []
@@ -1285,23 +1286,39 @@ class TestHandleAsset:
 
         assert response.status == 404
 
-    def test_fileAlias_servedAsAttachment_withRanges(self, tmp_path, monkeypatch):
+    def test_fileAlias_servesInlineOrDownload_withRanges(self, tmp_path, monkeypatch):
         monkeypatch.setattr(bot.web, "StreamResponse", FakeStreamResponse)
         save_manifest(manifest_path_of(tmp_path),
                       {"tok1234567890": stored_file(tmp_path, "tok1234567890", 10, 1)})
         (tmp_path / "tok1234567890.mp4").write_bytes(b"0123456789")
         app = link_app(tmp_path)
 
-        response = asyncio.run(handle_asset(link_request(app, name="file")))
-        assert response.status == 200
-        assert response.body == b"0123456789"
-        assert response.headers["Content-Disposition"].startswith("attachment;")
+        inline = asyncio.run(handle_asset(link_request(app, name="file")))
+        assert inline.status == 200
+        assert inline.body == b"0123456789"
+        assert inline.headers["Content-Disposition"].startswith("inline;")
+
+        forced = asyncio.run(handle_asset(link_request(app, name="file", query={"download": "1"})))
+        assert forced.headers["Content-Disposition"].startswith("attachment;")
 
         partial = asyncio.run(handle_asset(
             link_request(app, name="file", headers={"Range": "bytes=2-5"})))
         assert partial.status == 206
         assert partial.body == b"2345"
         assert partial.headers["Content-Range"] == "bytes 2-5/10"
+
+    def test_unplayableContainer_pageFallsBackToDownloadLink(self, tmp_path):
+        save_manifest(manifest_path_of(tmp_path), {"tok1234567890": {
+            "url": "https://x/v", "title": "t", "filename": "tok1234567890.mkv",
+            "size": 10, "created": 1,
+        }})
+        (tmp_path / "tok1234567890.mkv").write_bytes(b"0123456789")
+        app = link_app(tmp_path)
+
+        response = asyncio.run(handle_page(link_request(app)))
+
+        assert "<video" not in response.text
+        assert "Скачать полностью" in response.text
 
     def test_evictedFile_schedulesRedownload(self, tmp_path, monkeypatch):
         scheduled = []

@@ -50,6 +50,8 @@ CHUNK_SIZE = 1 << 20
 PREVIEW_SECONDS = 25
 PREVIEW_MAX_BYTES = 8 * 1024 * 1024
 FFMPEG_TIMEOUT = 300
+# Контейнеры, которые браузеры играют в <video> без перекодирования.
+PLAYABLE_SUFFIXES = {".mp4", ".m4v", ".mov", ".webm"}
 CONTENT_TYPES = {
     ".mp4": "video/mp4",
     ".m4v": "video/mp4",
@@ -492,10 +494,16 @@ def page_html(base_url, token, entry, ready):
         head.append(f'<meta property="og:video" content="{html.escape(f"{page}/{preview}")}">')
         head.append('<meta property="og:video:type" content="video/mp4">')
     if ready:
-        src = html.escape(f"{page}/{preview}" if preview else file_url)
+        suffix = Path(entry["filename"]).suffix.lower()
         poster_attr = f' poster="{html.escape(f"{page}/{poster}")}"' if poster else ""
-        body = (f'<video controls preload="metadata"{poster_attr} src="{src}"></video>'
-                f'<p><a href="{html.escape(file_url)}">Скачать полностью ({size_mb} МБ)</a></p>')
+        download_attr = html.escape(f"{file_url}?download=1")
+        if suffix in PLAYABLE_SUFFIXES:
+            # Полное видео прямо на странице; клип-превью остаётся только в og:video.
+            body = (f'<video controls preload="metadata"{poster_attr} src="{html.escape(file_url)}"></video>'
+                    f'<p><a href="{download_attr}">Скачать полностью ({size_mb} МБ)</a></p>')
+        else:
+            body = (f'<p>Контейнер {suffix} браузер не воспроизводит — скачай файл.</p>'
+                    f'<p><a href="{download_attr}">Скачать полностью ({size_mb} МБ)</a></p>')
         refresh = ""
     else:
         body = ("<p>Файл был вытеснен более новыми загрузками — уже качаю заново. "
@@ -535,7 +543,9 @@ async def handle_asset(request):
         if not path.is_file():
             schedule_redownload(request.app, token, entry.get("url"))
             return web.Response(status=200, content_type="text/html", text=PREPARING_HTML)
-        return await serve_file(request, path, entry.get("title"), attachment=True)
+        # По умолчанию inline — играет в <video> на странице; ?download=1 — качает.
+        return await serve_file(request, path, entry.get("title"),
+                                attachment="download" in request.query)
     if name and name in {entry.get("poster"), entry.get("preview")}:
         path = download_dir / name
         if path.is_file():
