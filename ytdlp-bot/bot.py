@@ -14,6 +14,7 @@ import os
 import re
 import secrets
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -44,6 +45,11 @@ DEFAULT_LINK_MAX_FILESIZE_MB = 8192
 NO_HEIGHT_LIMIT = 10_000
 TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{8,64}")
 CHUNK_SIZE = 1 << 20
+# Клик для telegram-превью ссылки: короткий, маленький, H.264+AAC+faststart —
+# только такой Telegram играет прямо в карточке сообщения.
+PREVIEW_SECONDS = 25
+PREVIEW_MAX_BYTES = 8 * 1024 * 1024
+FFMPEG_TIMEOUT = 300
 CONTENT_TYPES = {
     ".mp4": "video/mp4",
     ".m4v": "video/mp4",
@@ -254,6 +260,12 @@ def save_manifest(path, manifest):
     os.replace(tmp, path)
 
 
+def entry_paths(download_dir, entry):
+    """Файлы записи на диске: видео + постер + превью-клип."""
+    names = [entry["filename"], entry.get("poster"), entry.get("preview")]
+    return [Path(download_dir) / n for n in names if n]
+
+
 def evict_oldest(download_dir, manifest, limit_bytes, keep=None):
     """Удаляет файлы самых старых записей, пока хранилище не влезет в limit_bytes.
 
@@ -264,21 +276,48 @@ def evict_oldest(download_dir, manifest, limit_bytes, keep=None):
         return []
     files = {}
     for token, entry in manifest.items():
-        path = Path(download_dir) / entry["filename"]
-        if path.is_file():
-            files[token] = (path, path.stat().st_size)
-    total = sum(size for _, size in files.values())
+        paths = [(p, p.stat().st_size) for p in entry_paths(download_dir, entry) if p.is_file()]
+        if paths:
+            files[token] = paths
+    total = sum(size for paths in files.values() for _, size in paths)
     removed = []
     for token in sorted(files, key=lambda t: manifest[t].get("created", 0)):
         if total <= limit_bytes:
             break
         if token == keep:
             continue
-        path, size = files[token]
-        path.unlink(missing_ok=True)
-        total -= size
+        for path, size in files[token]:
+            path.unlink(missing_ok=True)
+            total -= size
         removed.append(token)
     return removed
+
+
+def preview_names(token):
+    return f"{token}.jpg", f"{token}.preview.mp4"
+
+
+def build_ffmpeg_cmds(video_path, poster_path, preview_path):
+    """Постер (один кадр ≤1280px) + клип ≤25 c 480p H.264/AAC с faststart."""
+    scale_preview = ("scale='min(854,iw)':'min(480,ih)'"
+                     ":force_original_aspect_ratio=decrease:force_divisible_by=2")
+    common = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+    return [
+        common + ["-ss", "2", "-i", str(video_path), "-frames:v", "1",
+                  "-vf", "scale='min(1280,iw)':-2", "-q:v", "4", str(poster_path)],
+        common + ["-t", str(PREVIEW_SECONDS), "-i", str(video_path), "-vf", scale_preview,
+                  "-c:v", "libx264", "-preset", "veryfast", "-crf", "30",
+                  "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", str(preview_path)],
+    ]
+
+
+def generate_media(video_path, poster_path, preview_path, run=subprocess.run):
+    """Best effort: без превью карточка ссылки просто станет текстовой."""
+    for cmd in build_ffmpeg_cmds(video_path, poster_path, preview_path):
+        try:
+            run(cmd, capture_output=True, timeout=FFMPEG_TIMEOUT, check=True)
+        except Exception as exc:
+            log.warning("preview generation failed (%s): %s", Path(cmd[-1]).name, exc)
 
 
 def store_video(url, download_dir, max_height, limit_bytes, cookies_file=None,
@@ -287,7 +326,7 @@ def store_video(url, download_dir, max_height, limit_bytes, cookies_file=None,
 
     token=null — создаётся новый; для перескачки по существующей ссылке
     передаётся старый токен, чтобы ссылка не менялась. После записи —
-    вытеснение самых старых файлов до storage_limit_bytes.
+    генерация постера/клипа для превью и вытеснение старых файлов.
     """
     download_dir = Path(download_dir)
     download_dir.mkdir(parents=True, exist_ok=True)
@@ -298,20 +337,35 @@ def store_video(url, download_dir, max_height, limit_bytes, cookies_file=None,
             url, workdir, max_height, limit_bytes, cookies_file, ydl_factory,
             too_large_reason="это больше лимита LINK_MAX_FILESIZE_MB для ссылок.",
         )
+        poster, preview = preview_names(token)
         entry = {
             "url": url,
             "title": title,
             "filename": token + path.suffix.lower(),
             "size": path.stat().st_size,
             "created": time.time(),
+            "poster": None,
+            "preview": None,
         }
+        target = download_dir / entry["filename"]
         with STORAGE_LOCK:
             index = load_manifest(manifest_path_of(download_dir))
             stale = index.get(token, {}).get("filename")
-            index[token] = entry
-            shutil.move(str(path), download_dir / entry["filename"])
+            shutil.move(str(path), target)
             if stale and stale != entry["filename"]:
                 (download_dir / stale).unlink(missing_ok=True)
+        # ffmpeg вне замка: не блокирует параллельные сохранения на минуты.
+        generate_media(target, download_dir / poster, download_dir / preview)
+        if (download_dir / poster).is_file():
+            entry["poster"] = poster
+        if (download_dir / preview).is_file():
+            if (download_dir / preview).stat().st_size > PREVIEW_MAX_BYTES:
+                (download_dir / preview).unlink()
+            else:
+                entry["preview"] = preview
+        with STORAGE_LOCK:
+            index = load_manifest(manifest_path_of(download_dir))
+            index[token] = entry
             evict_oldest(download_dir, index, storage_limit_bytes, keep=token)
             save_manifest(manifest_path_of(download_dir), index)
         return token, entry
@@ -355,28 +409,29 @@ def slugify_filename(title, suffix):
     return base + suffix
 
 
-def content_disposition(title, suffix):
-    """attachment + человекочитаемое имя: браузер сразу начинает скачивание."""
+def content_disposition(title, suffix, attachment=True):
+    """attachment — браузер сразу начинает скачивание; inline — играет в странице."""
+    kind = "attachment" if attachment else "inline"
     name = slugify_filename(title, suffix)
     fallback = re.sub(r"[^A-Za-z0-9._-]+", "_", name) or f"video{suffix}"
-    return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{urllib.parse.quote(name)}"
+    return f"{kind}; filename=\"{fallback}\"; filename*=UTF-8''{urllib.parse.quote(name)}"
 
 
-async def serve_file(request, path, title):
+async def serve_file(request, path, title, attachment=True):
     """Отдаёт файл с поддержкой Range (resumable-скачивание) без чтения всего в RAM."""
     path = Path(path)
     size = path.stat().st_size
     rng = parse_range(request.headers.get("Range"), size)
-    return await _serve(request, path, title, size, rng if rng else None)
+    return await _serve(request, path, title, size, rng if rng else None, attachment)
 
 
-async def _serve(request, path, title, size, rng):
+async def _serve(request, path, title, size, rng, attachment=True):
     start, end = rng if rng else (0, size - 1)
     headers = {
         "Accept-Ranges": "bytes",
         "Content-Length": str(end - start + 1),
         "Content-Type": content_type_for(path),
-        "Content-Disposition": content_disposition(title, path.suffix),
+        "Content-Disposition": content_disposition(title, path.suffix, attachment),
     }
     if rng:
         headers["Content-Range"] = f"bytes {start}-{end}/{size}"
@@ -407,21 +462,85 @@ PREPARING_HTML = """<!doctype html>
 """
 
 
-async def handle_link(request):
+def load_entry(download_dir, token):
+    if not TOKEN_RE.fullmatch(token):
+        return None
+    with STORAGE_LOCK:
+        return load_manifest(manifest_path_of(download_dir)).get(token)
+
+
+def page_html(base_url, token, entry, ready):
+    """HTML страницы /dl/<токен>: краулер Telegram читает og:* теги, люди — плеер."""
+    base = base_url.rstrip("/")
+    title = html.escape((entry.get("title") or "видео").strip() or "видео")
+    size_mb = max(1, round(entry.get("size", 0) / (1024 * 1024)))
+    page = f"{base}/{token}"
+    file_url = f"{page}/file"
+    head = [
+        '<meta property="og:type" content="video.other">',
+        f'<meta property="og:title" content="{title}">',
+        f'<meta property="og:description" content="{size_mb} МБ · ссылка вечная, '
+        'файл можно докачать в любой момент">',
+        f'<meta property="og:url" content="{html.escape(page)}">',
+        '<meta property="og:site_name" content="ytdlp-bot">',
+        '<meta name="robots" content="noindex">',
+    ]
+    poster, preview = entry.get("poster"), entry.get("preview")
+    if poster:
+        head.append(f'<meta property="og:image" content="{html.escape(f"{page}/{poster}")}">')
+    if ready and preview:
+        head.append(f'<meta property="og:video" content="{html.escape(f"{page}/{preview}")}">')
+        head.append('<meta property="og:video:type" content="video/mp4">')
+    if ready:
+        src = html.escape(f"{page}/{preview}" if preview else file_url)
+        poster_attr = f' poster="{html.escape(f"{page}/{poster}")}"' if poster else ""
+        body = (f'<video controls preload="metadata"{poster_attr} src="{src}"></video>'
+                f'<p><a href="{html.escape(file_url)}">Скачать полностью ({size_mb} МБ)</a></p>')
+        refresh = ""
+    else:
+        body = ("<p>Файл был вытеснен более новыми загрузками — уже качаю заново. "
+                "Страница обновится автоматически, можно закрыть и открыть позже.</p>")
+        refresh = '<meta http-equiv="refresh" content="30">'
+    return ("<!doctype html><html lang=ru><head><meta charset=utf-8>" + refresh
+            + f"<title>{title}</title>" + "".join(head) +
+            "</head><body style='font-family:sans-serif;max-width:800px;margin:2rem auto'>"
+            + f"<h1>{title}</h1>" + body + "</body></html>")
+
+
+async def handle_page(request):
+    """GET /dl/<токен> — страница со ссылкой (для превью Telegram и браузера)."""
     cfg = request.app["cfg"]
     token = request.match_info["token"]
-    if not TOKEN_RE.fullmatch(token):
-        return web.Response(status=404, text="Ссылка не найдена.")
-    download_dir = Path(cfg["download_dir"])
-    with STORAGE_LOCK:
-        entry = load_manifest(manifest_path_of(download_dir)).get(token)
+    entry = load_entry(cfg["download_dir"], token)
     if not entry:
         return web.Response(status=404, text="Ссылка не найдена. Запроси заново: /dlf <ссылка>")
-    path = download_dir / entry["filename"]
-    if not path.is_file():
+    ready = (Path(cfg["download_dir"]) / entry["filename"]).is_file()
+    if not ready:
         schedule_redownload(request.app, token, entry.get("url"))
-        return web.Response(status=200, content_type="text/html", text=PREPARING_HTML)
-    return await serve_file(request, path, entry.get("title"))
+    return web.Response(status=200, content_type="text/html",
+                        text=page_html(cfg["base_url"], token, entry, ready))
+
+
+async def handle_asset(request):
+    """GET /dl/<токен>/<имя> — file (скачивание) или постер/превью-клип (inline)."""
+    cfg = request.app["cfg"]
+    token = request.match_info["token"]
+    name = request.match_info["name"]
+    entry = load_entry(cfg["download_dir"], token)
+    if not entry:
+        return web.Response(status=404, text="Ссылка не найдена.")
+    download_dir = Path(cfg["download_dir"])
+    if name == "file":
+        path = download_dir / entry["filename"]
+        if not path.is_file():
+            schedule_redownload(request.app, token, entry.get("url"))
+            return web.Response(status=200, content_type="text/html", text=PREPARING_HTML)
+        return await serve_file(request, path, entry.get("title"), attachment=True)
+    if name and name in {entry.get("poster"), entry.get("preview")}:
+        path = download_dir / name
+        if path.is_file():
+            return await serve_file(request, path, None, attachment=False)
+    return web.Response(status=404, text="Файл не найден.")
 
 
 def schedule_redownload(app, token, url, spawn=asyncio.create_task):
@@ -453,8 +572,8 @@ def build_web_app(cfg):
     app["cfg"] = cfg
     app["busy"] = set()
     for method in ("add_get", "add_head"):
-        getattr(app.router, method)("/dl/{token}", handle_link)
-        getattr(app.router, method)("/dl/{token}/{name:.*}", handle_link)
+        getattr(app.router, method)("/dl/{token}", handle_page)
+        getattr(app.router, method)("/dl/{token}/{name}", handle_asset)
     return app
 
 
@@ -583,10 +702,10 @@ async def download_and_send(update: Update, context: ContextTypes.DEFAULT_TYPE, 
 
 
 def link_message(base_url, token, entry):
-    """HTML-текст ответа: вечная ссылка + размер + пояснение про перескачку."""
+    """HTML-текст ответа: ссылка на страницу с превью + размер + про вечность."""
     title = html.escape((entry.get("title") or "видео").strip() or "видео")
     size_mb = max(1, round(entry["size"] / (1024 * 1024)))
-    href = html.escape(f"{base_url.rstrip('/')}/{token}/{entry['filename']}")
+    href = html.escape(f"{base_url.rstrip('/')}/{token}")
     return (
         f'🔗 <a href="{href}">{title}</a>\n'
         f"{size_mb} МБ · ссылка вечная: если файл вытеснят более новые загрузки, "

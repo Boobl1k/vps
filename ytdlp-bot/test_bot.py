@@ -20,6 +20,7 @@ from bot import (
     FileTooLargeError,
     available_heights,
     best_audio_size,
+    build_ffmpeg_cmds,
     build_opts,
     choose_start_index,
     command_url,
@@ -33,7 +34,9 @@ from bot import (
     extract_url,
     final_path,
     format_candidates,
-    handle_link,
+    generate_media,
+    handle_asset,
+    handle_page,
     is_allowed,
     link_message,
     load_manifest,
@@ -42,7 +45,9 @@ from bot import (
     manifest_path_of,
     parse_allowed_ids,
     parse_range,
+    preview_names,
     requester_mention,
+    resolve_base_url,
     save_manifest,
     schedule_redownload,
     store_video,
@@ -879,10 +884,10 @@ class TestResolveBaseUrl:
         assert bot.resolve_base_url({"BOT_DOMAIN": "  ", "PUBLIC_BASE_URL": ""}) == ""
 
 
-def stored_file(tmp_path, token, size, created):
+def stored_file(tmp_path, token, size, created, poster=None, preview=None):
     (tmp_path / f"{token}.mp4").write_bytes(b"x" * size)
     return {"url": "https://x/v", "title": token, "filename": f"{token}.mp4",
-            "size": size, "created": created}
+            "size": size, "created": created, "poster": poster, "preview": preview}
 
 
 class TestEvictOldest:
@@ -958,6 +963,10 @@ def fake_downloader(suffix=".mp4", size=123, title="My video", error=None, workd
 
 
 class TestStoreVideo:
+    @pytest.fixture(autouse=True)
+    def _no_ffmpeg(self, monkeypatch):
+        monkeypatch.setattr(bot, "generate_media", lambda *args: None)
+
     def test_happyPath_savesFileAndManifest(self, tmp_path, monkeypatch):
         download, _ = fake_downloader()
         monkeypatch.setattr(bot, "download_video", download)
@@ -1030,6 +1039,77 @@ class TestStoreVideo:
             store_video("https://x/v", tmp_path / "dl", 1080, 10**9)
 
         assert list((tmp_path / "dl").iterdir()) == []
+
+    def test_generatedMedia_recordedInEntry(self, tmp_path, monkeypatch):
+        storage = tmp_path / "dl"
+
+        def fake_media(video_path, poster_path, preview_path, *args):
+            Path(poster_path).write_bytes(b"jpg")
+            Path(preview_path).write_bytes(b"mp4")
+
+        download, _ = fake_downloader()
+        monkeypatch.setattr(bot, "download_video", download)
+        monkeypatch.setattr(bot, "generate_media", fake_media)
+
+        token, entry = store_video("https://x/v", storage, 1080, 10**9)
+
+        assert entry["poster"] == f"{token}.jpg"
+        assert entry["preview"] == f"{token}.preview.mp4"
+        assert load_manifest(manifest_path_of(storage)) == {token: entry}
+
+    def test_oversizedPreview_dropped(self, tmp_path, monkeypatch):
+        storage = tmp_path / "dl"
+
+        def fake_media(video_path, poster_path, preview_path, *args):
+            Path(poster_path).write_bytes(b"jpg")
+            Path(preview_path).write_bytes(b"x" * 100)
+
+        download, _ = fake_downloader()
+        monkeypatch.setattr(bot, "download_video", download)
+        monkeypatch.setattr(bot, "generate_media", fake_media)
+        monkeypatch.setattr(bot, "PREVIEW_MAX_BYTES", 10)
+
+        token, entry = store_video("https://x/v", storage, 1080, 10**9)
+
+        assert entry["poster"] == f"{token}.jpg"
+        assert entry["preview"] is None
+        assert not (storage / f"{token}.preview.mp4").exists()
+
+
+class TestGenerateMedia:
+    def test_previewNames_derivedFromToken(self):
+        assert preview_names("abc123") == ("abc123.jpg", "abc123.preview.mp4")
+
+    def test_runsPosterAndPreviewCommands(self):
+        calls = []
+
+        def run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+
+        generate_media(Path("v.mp4"), Path("v.jpg"), Path("v.preview.mp4"), run=run)
+
+        assert len(calls) == 2
+        poster_cmd, poster_kwargs = calls[0]
+        preview_cmd, preview_kwargs = calls[1]
+        assert poster_cmd[0] == "ffmpeg" and "-frames:v" in poster_cmd
+        assert poster_cmd[-1] == "v.jpg"
+        assert preview_cmd[-1] == "v.preview.mp4"
+        assert "-movflags" in preview_cmd and "+faststart" in preview_cmd
+        assert f"-t" in preview_cmd and str(bot.PREVIEW_SECONDS) in preview_cmd
+        assert all(kw["check"] is True and kw["timeout"] == bot.FFMPEG_TIMEOUT
+                   for _, kw in calls)
+
+    def test_ffmpegFailure_swallowed(self):
+        def boom(cmd, **kwargs):
+            raise FileNotFoundError("ffmpeg not installed")
+
+        generate_media(Path("v.mp4"), Path("v.jpg"), Path("v.preview.mp4"), run=boom)
+
+    def test_buildCmds_areTwoInvocations(self):
+        cmds = build_ffmpeg_cmds("a.mp4", "a.jpg", "a.preview.mp4")
+
+        assert len(cmds) == 2
+        assert all(cmd[:4] == ["ffmpeg", "-hide_banner", "-loglevel", "error"] for cmd in cmds)
 
 
 class TestParseRange:
@@ -1123,6 +1203,7 @@ def link_cfg(tmp_path, **overrides):
         "link_limit_bytes": 10**9,
         "storage_limit_bytes": 15 * 1024**3,
         "web_port": 8080,
+        "base_url": "https://x/dl",
     }
     cfg.update(overrides)
     return cfg
@@ -1132,76 +1213,124 @@ def link_app(tmp_path, **overrides):
     return {"cfg": link_cfg(tmp_path, **overrides), "busy": set()}
 
 
-def link_request(app, token="tok1234567890", headers=None, method="GET"):
+def link_request(app, token="tok1234567890", name=None, headers=None, method="GET"):
     request = MagicMock()
     request.method = method
-    request.match_info = {"token": token}
+    request.match_info = {"token": token, "name": name}
     request.headers = headers or {}
     request.app = app
     return request
 
 
-class TestHandleLink:
-    def test_malformedToken_404(self, tmp_path):
+class TestHandlePage:
+    def test_malformedOrUnknownToken_404(self, tmp_path):
         app = link_app(tmp_path)
 
-        response = asyncio.run(handle_link(link_request(app, token="x")))
+        assert asyncio.run(handle_page(link_request(app, token="x"))).status == 404
+        assert asyncio.run(handle_page(link_request(app))).status == 404
 
-        assert response.status == 404
-
-    def test_unknownToken_404(self, tmp_path):
+    def test_readyVideo_pageCarriesOgTagsAndPlayer(self, tmp_path):
+        save_manifest(manifest_path_of(tmp_path), {
+            "tok1234567890": stored_file(tmp_path, "tok1234567890", 10, 1,
+                                         poster="tok1234567890.jpg",
+                                         preview="tok1234567890.preview.mp4"),
+        })
         app = link_app(tmp_path)
 
-        response = asyncio.run(handle_link(link_request(app, token="tok12345678901234567890")))
+        response = asyncio.run(handle_page(link_request(app)))
 
-        assert response.status == 404
+        assert response.status == 200
+        assert response.content_type == "text/html"
+        assert '<meta property="og:type" content="video.other">' in response.text
+        assert 'content="https://x/dl/tok1234567890/tok1234567890.jpg"' in response.text
+        assert 'content="https://x/dl/tok1234567890/tok1234567890.preview.mp4"' in response.text
+        assert '<meta property="og:video:type" content="video/mp4">' in response.text
+        assert "<video controls" in response.text
+        assert 'href="https://x/dl/tok1234567890/file"' in response.text
 
-    def test_evictedFile_schedulesRedownloadAndSaysPreparing(self, tmp_path, monkeypatch):
+    def test_evictedFile_schedulesRedownloadAndAutoRefresh(self, tmp_path, monkeypatch):
         scheduled = []
         monkeypatch.setattr(bot, "schedule_redownload",
                             lambda app, token, url: scheduled.append((token, url)) or True)
         save_manifest(manifest_path_of(tmp_path), {"tok1234567890": {
             "url": "https://x/v", "title": "t", "filename": "tok1234567890.mp4",
             "size": 10, "created": 1,
-        }})  # файла нет — он был вытеснен
+        }})  # файла нет — вытеснен
         app = link_app(tmp_path)
 
-        response = asyncio.run(handle_link(link_request(app)))
+        response = asyncio.run(handle_page(link_request(app)))
 
         assert response.status == 200
-        assert response.content_type == "text/html"
-        assert "Готовлю" in response.text
+        assert 'http-equiv="refresh"' in response.text
+        assert "og:video" not in response.text
         assert scheduled == [("tok1234567890", "https://x/v")]
 
-    def test_existingFile_servedWithAttachmentHeaders(self, tmp_path, monkeypatch):
+    def test_titleInPage_escaped(self, tmp_path):
+        save_manifest(manifest_path_of(tmp_path),
+                      {"tok1234567890": stored_file(tmp_path, "tok1234567890", 10, 1)})
+        app = link_app(tmp_path)
+        save_manifest(manifest_path_of(tmp_path), {"tok1234567890": {
+            **load_manifest(manifest_path_of(tmp_path))["tok1234567890"], "title": "a<b & c"}})
+
+        response = asyncio.run(handle_page(link_request(app)))
+
+        assert "a&lt;b &amp; c" in response.text
+
+
+class TestHandleAsset:
+    def test_unknownToken_404(self, tmp_path):
+        app = link_app(tmp_path)
+
+        response = asyncio.run(handle_asset(link_request(app, name="file")))
+
+        assert response.status == 404
+
+    def test_fileAlias_servedAsAttachment_withRanges(self, tmp_path, monkeypatch):
         monkeypatch.setattr(bot.web, "StreamResponse", FakeStreamResponse)
         save_manifest(manifest_path_of(tmp_path),
                       {"tok1234567890": stored_file(tmp_path, "tok1234567890", 10, 1)})
         (tmp_path / "tok1234567890.mp4").write_bytes(b"0123456789")
         app = link_app(tmp_path)
 
-        response = asyncio.run(handle_link(link_request(app)))
-
+        response = asyncio.run(handle_asset(link_request(app, name="file")))
         assert response.status == 200
         assert response.body == b"0123456789"
-        assert response.headers["Content-Length"] == "10"
-        assert response.headers["Accept-Ranges"] == "bytes"
-        assert response.headers["Content-Type"] == "video/mp4"
         assert response.headers["Content-Disposition"].startswith("attachment;")
 
-    def test_rangeRequest_serves206Slice(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(bot.web, "StreamResponse", FakeStreamResponse)
+        partial = asyncio.run(handle_asset(
+            link_request(app, name="file", headers={"Range": "bytes=2-5"})))
+        assert partial.status == 206
+        assert partial.body == b"2345"
+        assert partial.headers["Content-Range"] == "bytes 2-5/10"
+
+    def test_evictedFile_schedulesRedownload(self, tmp_path, monkeypatch):
+        scheduled = []
+        monkeypatch.setattr(bot, "schedule_redownload",
+                            lambda app, token, url: scheduled.append((token, url)) or True)
         save_manifest(manifest_path_of(tmp_path),
                       {"tok1234567890": stored_file(tmp_path, "tok1234567890", 10, 1)})
-        (tmp_path / "tok1234567890.mp4").write_bytes(b"0123456789")
+        (tmp_path / "tok1234567890.mp4").unlink()
         app = link_app(tmp_path)
 
-        response = asyncio.run(handle_link(link_request(app, headers={"Range": "bytes=2-5"})))
+        response = asyncio.run(handle_asset(link_request(app, name="file")))
 
-        assert response.status == 206
-        assert response.body == b"2345"
-        assert response.headers["Content-Range"] == "bytes 2-5/10"
-        assert response.headers["Content-Length"] == "4"
+        assert response.content_type == "text/html"
+        assert scheduled == [("tok1234567890", "https://x/v")]
+
+    def test_preview_servedInline(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(bot.web, "StreamResponse", FakeStreamResponse)
+        preview = "tok1234567890.preview.mp4"
+        save_manifest(manifest_path_of(tmp_path),
+                      {"tok1234567890": stored_file(tmp_path, "tok1234567890", 10, 1,
+                                                    preview=preview)})
+        (tmp_path / preview).write_bytes(b"pv")
+        app = link_app(tmp_path)
+
+        response = asyncio.run(handle_asset(link_request(app, name=preview)))
+
+        assert response.status == 200
+        assert response.body == b"pv"
+        assert response.headers["Content-Disposition"].startswith("inline;")
 
     def test_headRequest_headersOnly(self, tmp_path, monkeypatch):
         monkeypatch.setattr(bot.web, "StreamResponse", FakeStreamResponse)
@@ -1210,11 +1339,20 @@ class TestHandleLink:
         (tmp_path / "tok1234567890.mp4").write_bytes(b"0123456789")
         app = link_app(tmp_path)
 
-        response = asyncio.run(handle_link(link_request(app, method="HEAD")))
+        response = asyncio.run(handle_asset(link_request(app, name="file", method="HEAD")))
 
         assert response.status == 200
         assert response.body == b""
         assert response.headers["Content-Length"] == "10"
+
+    def test_forgottenName_404(self, tmp_path):
+        save_manifest(manifest_path_of(tmp_path),
+                      {"tok1234567890": stored_file(tmp_path, "tok1234567890", 10, 1)})
+        app = link_app(tmp_path)
+
+        response = asyncio.run(handle_asset(link_request(app, name="secret.txt")))
+
+        assert response.status == 404
 
 
 class TestScheduleRedownload:
@@ -1290,13 +1428,13 @@ class TestLinkMessage:
 
         text = link_message("https://x/dl/", "tok1", entry)
 
-        assert '<a href="https://x/dl/tok1/tok1.mp4">Видео &amp; &lt;b&gt;</a>' in text
+        assert '<a href="https://x/dl/tok1">Видео &amp; &lt;b&gt;</a>' in text
         assert "5 МБ" in text
 
     def test_trailingSlashInBaseUrl_normalized(self):
         entry = {"title": "t", "size": 1024, "filename": "tok1.mp4"}
 
-        assert "https://x/dl/tok1/tok1.mp4" in link_message("https://x/dl//", "tok1", entry)
+        assert "https://x/dl/tok1" in link_message("https://x/dl//", "tok1", entry)
 
     def test_missingTitle_fallsBackToVideoWord(self):
         entry = {"size": 1024, "filename": "tok1.mp4"}
@@ -1401,7 +1539,7 @@ class TestDownloadAndLink:
         assert args[0] == "https://x/v"
         assert kwargs == {}
         text = status.edit_text.await_args.args[0]
-        assert 'href="https://x/dl/tok1/tok1.mp4"' in text
+        assert 'href="https://x/dl/tok1"' in text
         assert status.edit_text.await_args.kwargs["parse_mode"] == ParseMode.HTML
 
     def test_noBaseUrl_disabledBeforeAnyWork(self, tmp_path, monkeypatch):
