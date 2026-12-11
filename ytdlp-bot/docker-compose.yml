@@ -5,12 +5,32 @@ services:
     container_name: ytdlp-bot
     pull_policy: missing
     restart: unless-stopped
-    # No published ports and no shared nginx: the bot only makes outbound
-    # requests to the Telegram Bot API and video sites.
+    # No published ports. Outbound: Telegram Bot API + video sites. Inbound:
+    # /dl/ file links (the /dlf command) are proxied by the shared nginx over
+    # proxy-net — no port is exposed to the internet directly.
     environment:
       - BOT_TOKEN=${BOT_TOKEN}
       - ALLOWED_USER_IDS=${ALLOWED_USER_IDS:-}
       - MAX_HEIGHT=${MAX_HEIGHT:-720}
       - MAX_FILESIZE_MB=${MAX_FILESIZE_MB:-48}
+      # /dlf links: set BOT_DOMAIN, ytdlp-bot.sh wires nginx + cert automatically.
+      # PUBLIC_BASE_URL overrides the derived https://BOT_DOMAIN/dl if set.
+      - BOT_DOMAIN=${BOT_DOMAIN:-}
+      - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-}
+      # 0 = no resolution cap for /dlf (only LINK_MAX_FILESIZE_MB applies)
+      - LINK_MAX_HEIGHT=${LINK_MAX_HEIGHT:-0}
+      - LINK_MAX_FILESIZE_MB=${LINK_MAX_FILESIZE_MB:-8192}
+      # storage quota: oldest files are evicted when total size exceeds this
+      - STORAGE_LIMIT_GB=${STORAGE_LIMIT_GB:-15}
+      - WEB_PORT=${WEB_PORT:-8080}
     volumes:
-      - ./data:/data   # optional cookies.txt for YouTube (see readme.txt)
+      # optional cookies.txt + persistent /dlf download storage (index.json + files)
+      - ./data:/data
+    networks:
+      - default
+      - proxy-net
+
+networks:
+  proxy-net:
+    external: true
+    name: proxy-net

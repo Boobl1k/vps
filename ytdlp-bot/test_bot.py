@@ -1,6 +1,7 @@
 """Unit-тесты логики бота: изолированные, без сети и Telegram (yt-dlp мокируется)."""
 
 import asyncio
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -13,6 +14,8 @@ import bot
 from bot import (
     CAPTION_LIMIT,
     COMMAND_USAGE,
+    LINK_DISABLED,
+    LINK_USAGE,
     PRIVATE_DENIED,
     FileTooLargeError,
     available_heights,
@@ -20,17 +23,29 @@ from bot import (
     build_opts,
     choose_start_index,
     command_url,
+    content_disposition,
+    content_type_for,
     delete_command_message,
     download_video,
     ensure_allowed,
     estimate_height_size,
+    evict_oldest,
     extract_url,
     final_path,
     format_candidates,
+    handle_link,
     is_allowed,
+    link_message,
+    load_manifest,
     make_caption,
+    make_token,
+    manifest_path_of,
     parse_allowed_ids,
+    parse_range,
     requester_mention,
+    save_manifest,
+    schedule_redownload,
+    store_video,
 )
 
 
@@ -815,3 +830,618 @@ class TestDownloadAndSend:
 
         msg.delete.assert_not_awaited()
         status.edit_text.assert_awaited_once_with("слишком большое")
+
+
+class TestManifest:
+    def test_roundtrip_preservesData(self, tmp_path):
+        path = manifest_path_of(tmp_path)
+        data = {"tok": {"url": "https://x", "title": "Тест «кавычки»",
+                        "filename": "tok.mp4", "size": 5, "created": 1.5}}
+
+        save_manifest(path, data)
+
+        assert load_manifest(path) == data
+
+    def test_missingFile_returnsEmpty(self, tmp_path):
+        assert load_manifest(manifest_path_of(tmp_path)) == {}
+
+    def test_brokenJson_returnsEmpty(self, tmp_path):
+        path = manifest_path_of(tmp_path)
+        path.write_text("{не json", encoding="utf-8")
+
+        assert load_manifest(path) == {}
+
+    def test_jsonOfWrongType_returnsEmpty(self, tmp_path):
+        path = manifest_path_of(tmp_path)
+        path.write_text("[1, 2]", encoding="utf-8")
+
+        assert load_manifest(path) == {}
+
+
+class TestMakeToken:
+    def test_tokensAreUniqueAndMatchPattern(self):
+        tokens = {make_token() for _ in range(200)}
+
+        assert len(tokens) == 200
+        assert all(bot.TOKEN_RE.fullmatch(t) for t in tokens)
+
+
+class TestResolveBaseUrl:
+    def test_publicUrlWins(self):
+        env = {"PUBLIC_BASE_URL": "https://files.example.com/dl/", "BOT_DOMAIN": "dl.example.com"}
+
+        assert bot.resolve_base_url(env) == "https://files.example.com/dl"
+
+    def test_noPublicUrl_derivedFromDomain(self):
+        assert bot.resolve_base_url({"BOT_DOMAIN": "dl.example.com"}) == "https://dl.example.com/dl"
+
+    def test_nothingSet_returnsEmpty(self):
+        assert bot.resolve_base_url({"BOT_DOMAIN": "  ", "PUBLIC_BASE_URL": ""}) == ""
+
+
+def stored_file(tmp_path, token, size, created):
+    (tmp_path / f"{token}.mp4").write_bytes(b"x" * size)
+    return {"url": "https://x/v", "title": token, "filename": f"{token}.mp4",
+            "size": size, "created": created}
+
+
+class TestEvictOldest:
+    def test_noLimit_doesNothing(self, tmp_path):
+        manifest = {"a": stored_file(tmp_path, "a", 100, 1)}
+
+        assert evict_oldest(tmp_path, manifest, 0) == []
+        assert (tmp_path / "a.mp4").is_file()
+
+    def test_underLimit_removesNothing(self, tmp_path):
+        manifest = {"a": stored_file(tmp_path, "a", 100, 1), "b": stored_file(tmp_path, "b", 100, 2)}
+
+        assert evict_oldest(tmp_path, manifest, 1000) == []
+
+    def test_overLimit_removesOldestFirst(self, tmp_path):
+        manifest = {"b": stored_file(tmp_path, "b", 100, 2),
+                    "a": stored_file(tmp_path, "a", 100, 1),
+                    "c": stored_file(tmp_path, "c", 100, 3)}
+
+        removed = evict_oldest(tmp_path, manifest, 250)
+
+        assert removed == ["a"]
+        assert not (tmp_path / "a.mp4").exists()
+        assert (tmp_path / "b.mp4").is_file()
+        assert (tmp_path / "c.mp4").is_file()
+
+    def test_evictionKeepsManifestEntries_linksStayAlive(self, tmp_path):
+        manifest = {"a": stored_file(tmp_path, "a", 100, 1), "b": stored_file(tmp_path, "b", 100, 2)}
+
+        evict_oldest(tmp_path, manifest, 100)
+
+        assert manifest["a"]["url"] == "https://x/v"
+
+    def test_keepProtectsNewest(self, tmp_path):
+        manifest = {"a": stored_file(tmp_path, "a", 100, 1), "b": stored_file(tmp_path, "b", 100, 2),
+                    "c": stored_file(tmp_path, "c", 100, 3)}
+
+        removed = evict_oldest(tmp_path, manifest, 50, keep="c")
+
+        assert removed == ["a", "b"]
+        assert (tmp_path / "c.mp4").is_file()
+
+    def test_entriesWithoutFile_notCounted(self, tmp_path):
+        manifest = {"a": stored_file(tmp_path, "a", 100, 1),
+                    "ghost": {"url": "https://x/v", "filename": "ghost.mp4", "created": 0}}
+
+        assert evict_oldest(tmp_path, manifest, 1000) == []
+
+    def test_stopsAsSoonAsFits(self, tmp_path):
+        manifest = {"a": stored_file(tmp_path, "a", 100, 1), "b": stored_file(tmp_path, "b", 100, 2),
+                    "c": stored_file(tmp_path, "c", 100, 3)}
+
+        removed = evict_oldest(tmp_path, manifest, 200)
+
+        assert removed == ["a"]
+
+
+def fake_downloader(suffix=".mp4", size=123, title="My video", error=None, workdirs=None):
+    """Заглушка download_video: пишет файл в workdir, помня вызовы и каталоги."""
+    calls = []
+
+    def download(url, workdir, *args, **kwargs):
+        calls.append((url, workdir, args, kwargs))
+        if workdirs is not None:
+            workdirs.append(Path(workdir))
+        if error is not None:
+            raise error
+        path = Path(workdir) / f"video{suffix}"
+        path.write_bytes(b"x" * size)
+        return path, title
+
+    return download, calls
+
+
+class TestStoreVideo:
+    def test_happyPath_savesFileAndManifest(self, tmp_path, monkeypatch):
+        download, _ = fake_downloader()
+        monkeypatch.setattr(bot, "download_video", download)
+        storage = tmp_path / "dl"
+
+        token, entry = store_video("https://x/v", storage, 1080, 10**9)
+
+        assert entry["filename"] == token + ".mp4"
+        assert entry["url"] == "https://x/v"
+        assert entry["title"] == "My video"
+        assert entry["size"] == 123
+        assert (storage / entry["filename"]).read_bytes() == b"x" * 123
+        assert load_manifest(manifest_path_of(storage)) == {token: entry}
+
+    def test_tempWorkdirAlwaysRemoved(self, tmp_path, monkeypatch):
+        workdirs = []
+        download, _ = fake_downloader(workdirs=workdirs)
+        monkeypatch.setattr(bot, "download_video", download)
+
+        store_video("https://x/v", tmp_path / "dl", 1080, 10**9)
+
+        assert workdirs and all(not wd.exists() for wd in workdirs)
+
+    def test_storageLimit_evictsOlderFileKeepsItsEntry(self, tmp_path, monkeypatch):
+        download, _ = fake_downloader(size=100)
+        monkeypatch.setattr(bot, "download_video", download)
+        storage = tmp_path / "dl"
+        first, _ = store_video("https://x/v", storage, 1080, 10**9, storage_limit_bytes=150)
+
+        second, _ = store_video("https://x/w", storage, 1080, 10**9, storage_limit_bytes=150)
+
+        assert not (storage / f"{first}.mp4").exists()
+        assert (storage / f"{second}.mp4").is_file()
+        index = load_manifest(manifest_path_of(storage))
+        assert index[first]["url"] == "https://x/v"
+        assert index[second]["url"] == "https://x/w"
+
+    def test_existingToken_reusesLinkReplacesFile(self, tmp_path, monkeypatch):
+        download, _ = fake_downloader(size=100)
+        monkeypatch.setattr(bot, "download_video", download)
+        storage = tmp_path / "dl"
+        token, _ = store_video("https://x/v", storage, 1080, 10**9, token="tok1")
+
+        same, entry = store_video("https://x/v", storage, 1080, 10**9, token="tok1",
+                                 storage_limit_bytes=None)
+
+        assert same == "tok1"
+        assert entry["filename"] == "tok1.mp4"
+        assert sorted(p.name for p in storage.iterdir()) == ["index.json", "tok1.mp4"]
+
+    def test_newExtensionOldFileRemoved(self, tmp_path, monkeypatch):
+        storage = tmp_path / "dl"
+        mp4, _ = fake_downloader(suffix=".mp4")
+        monkeypatch.setattr(bot, "download_video", mp4)
+        store_video("https://x/v", storage, 1080, 10**9, token="tok1")
+        mkv, _ = fake_downloader(suffix=".mkv")
+        monkeypatch.setattr(bot, "download_video", mkv)
+
+        _, entry = store_video("https://x/v", storage, 1080, 10**9, token="tok1")
+
+        assert entry["filename"] == "tok1.mkv"
+        assert not (storage / "tok1.mp4").exists()
+
+    def test_downloadError_propagatesNothingStored(self, tmp_path, monkeypatch):
+        boom = yt_dlp.utils.DownloadError("boom")
+        download, _ = fake_downloader(error=boom)
+        monkeypatch.setattr(bot, "download_video", download)
+
+        with pytest.raises(yt_dlp.utils.DownloadError):
+            store_video("https://x/v", tmp_path / "dl", 1080, 10**9)
+
+        assert list((tmp_path / "dl").iterdir()) == []
+
+
+class TestParseRange:
+    def test_noHeader_returnsNone(self):
+        assert parse_range(None, 100) is None
+        assert parse_range("", 100) is None
+
+    def test_closedRange(self):
+        assert parse_range("bytes=1-10", 100) == (1, 10)
+
+    def test_openEndedRange(self):
+        assert parse_range("bytes=40-", 100) == (40, 99)
+
+    def test_suffixRange(self):
+        assert parse_range("bytes=-30", 100) == (70, 99)
+
+    def test_endBeyondSize_clamped(self):
+        assert parse_range("bytes=0-9999", 100) == (0, 99)
+
+    def test_singleByte(self):
+        assert parse_range("bytes=5-5", 100) == (5, 5)
+
+    def test_startBeyondSize_ignored(self):
+        assert parse_range("bytes=200-", 100) is False
+
+    def test_invertedRange_ignored(self):
+        assert parse_range("bytes=50-10", 100) is False
+
+    def test_multipleRanges_ignored(self):
+        assert parse_range("bytes=0-1,4-5", 100) is False
+
+    def test_wrongUnitOrGarbage_ignored(self):
+        assert parse_range("items=0-1", 100) is False
+        assert parse_range("bytes=abc", 100) is False
+        assert parse_range("bytes=", 100) is False
+        assert parse_range("bytes", 100) is False
+
+    def test_zeroSizeFile_ignored(self):
+        assert parse_range("bytes=0-", 0) is False
+
+
+class TestFileHeaders:
+    def test_knownExtensions(self):
+        assert content_type_for("a.mp4") == "video/mp4"
+        assert content_type_for("a.mkv") == "video/x-matroska"
+        assert content_type_for("a.webm") == "video/webm"
+
+    def test_unknownExtension_octetStream(self):
+        assert content_type_for("a.foo") == "application/octet-stream"
+
+    def test_unicodeTitle_encodedInFilenameStar(self):
+        disposition = content_disposition("Тест ролика", ".mp4")
+
+        assert disposition.startswith("attachment; filename=")
+        assert "filename*=UTF-8''%D0%A2%D0%B5%D1%81%D1%82%20%D1%80%D0%BE%D0%BB%D0%B8%D0%BA%D0%B0.mp4" in disposition
+
+    def test_pathSeparatorInTitle_sanitizedInFallback(self):
+        disposition = content_disposition('a/b\\c:d?e"f', ".mp4")
+
+        assert 'filename="a_b_c_d_e_f.mp4"' in disposition
+
+    def test_emptyTitle_fallsBackToVideoName(self):
+        assert "filename=\"video.mp4\"" in content_disposition(None, ".mp4")
+
+
+class FakeStreamResponse:
+    """Заглушка web.StreamResponse: пишет тело в buffer вместо сокета."""
+
+    def __init__(self, status=200, headers=None):
+        self.status = status
+        self.headers = dict(headers or {})
+        self.body = b""
+        self.prepared = False
+
+    async def prepare(self, request):
+        self.prepared = True
+
+    async def write(self, data):
+        self.body += data
+
+    async def write_eof(self):
+        pass
+
+
+def link_cfg(tmp_path, **overrides):
+    cfg = {
+        "download_dir": tmp_path,
+        "semaphore": asyncio.Semaphore(2),
+        "cookies": None,
+        "link_max_height": 1080,
+        "link_limit_bytes": 10**9,
+        "storage_limit_bytes": 15 * 1024**3,
+        "web_port": 8080,
+    }
+    cfg.update(overrides)
+    return cfg
+
+
+def link_app(tmp_path, **overrides):
+    return {"cfg": link_cfg(tmp_path, **overrides), "busy": set()}
+
+
+def link_request(app, token="tok1234567890", headers=None, method="GET"):
+    request = MagicMock()
+    request.method = method
+    request.match_info = {"token": token}
+    request.headers = headers or {}
+    request.app = app
+    return request
+
+
+class TestHandleLink:
+    def test_malformedToken_404(self, tmp_path):
+        app = link_app(tmp_path)
+
+        response = asyncio.run(handle_link(link_request(app, token="x")))
+
+        assert response.status == 404
+
+    def test_unknownToken_404(self, tmp_path):
+        app = link_app(tmp_path)
+
+        response = asyncio.run(handle_link(link_request(app, token="tok12345678901234567890")))
+
+        assert response.status == 404
+
+    def test_evictedFile_schedulesRedownloadAndSaysPreparing(self, tmp_path, monkeypatch):
+        scheduled = []
+        monkeypatch.setattr(bot, "schedule_redownload",
+                            lambda app, token, url: scheduled.append((token, url)) or True)
+        save_manifest(manifest_path_of(tmp_path), {"tok1234567890": {
+            "url": "https://x/v", "title": "t", "filename": "tok1234567890.mp4",
+            "size": 10, "created": 1,
+        }})  # файла нет — он был вытеснен
+        app = link_app(tmp_path)
+
+        response = asyncio.run(handle_link(link_request(app)))
+
+        assert response.status == 200
+        assert response.content_type == "text/html"
+        assert "Готовлю" in response.text
+        assert scheduled == [("tok1234567890", "https://x/v")]
+
+    def test_existingFile_servedWithAttachmentHeaders(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(bot.web, "StreamResponse", FakeStreamResponse)
+        save_manifest(manifest_path_of(tmp_path),
+                      {"tok1234567890": stored_file(tmp_path, "tok1234567890", 10, 1)})
+        (tmp_path / "tok1234567890.mp4").write_bytes(b"0123456789")
+        app = link_app(tmp_path)
+
+        response = asyncio.run(handle_link(link_request(app)))
+
+        assert response.status == 200
+        assert response.body == b"0123456789"
+        assert response.headers["Content-Length"] == "10"
+        assert response.headers["Accept-Ranges"] == "bytes"
+        assert response.headers["Content-Type"] == "video/mp4"
+        assert response.headers["Content-Disposition"].startswith("attachment;")
+
+    def test_rangeRequest_serves206Slice(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(bot.web, "StreamResponse", FakeStreamResponse)
+        save_manifest(manifest_path_of(tmp_path),
+                      {"tok1234567890": stored_file(tmp_path, "tok1234567890", 10, 1)})
+        (tmp_path / "tok1234567890.mp4").write_bytes(b"0123456789")
+        app = link_app(tmp_path)
+
+        response = asyncio.run(handle_link(link_request(app, headers={"Range": "bytes=2-5"})))
+
+        assert response.status == 206
+        assert response.body == b"2345"
+        assert response.headers["Content-Range"] == "bytes 2-5/10"
+        assert response.headers["Content-Length"] == "4"
+
+    def test_headRequest_headersOnly(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(bot.web, "StreamResponse", FakeStreamResponse)
+        save_manifest(manifest_path_of(tmp_path),
+                      {"tok1234567890": stored_file(tmp_path, "tok1234567890", 10, 1)})
+        (tmp_path / "tok1234567890.mp4").write_bytes(b"0123456789")
+        app = link_app(tmp_path)
+
+        response = asyncio.run(handle_link(link_request(app, method="HEAD")))
+
+        assert response.status == 200
+        assert response.body == b""
+        assert response.headers["Content-Length"] == "10"
+
+
+class TestScheduleRedownload:
+    def spawn_recorder(self):
+        spawned = []
+
+        def spawn(coro):
+            coro.close()
+            spawned.append(coro)
+            return MagicMock()
+
+        return spawned, spawn
+
+    def test_firstRequest_startsTask(self, tmp_path):
+        spawned, spawn = self.spawn_recorder()
+        app = link_app(tmp_path)
+
+        started = schedule_redownload(app, "tok1", "https://x/v", spawn=spawn)
+
+        assert started is True
+        assert app["busy"] == {"tok1"}
+        assert len(spawned) == 1
+
+    def test_runningTask_notDuplicated(self, tmp_path):
+        _, spawn = self.spawn_recorder()
+        app = link_app(tmp_path)
+        schedule_redownload(app, "tok1", "https://x/v", spawn=spawn)
+
+        started = schedule_redownload(app, "tok1", "https://x/v", spawn=spawn)
+
+        assert started is False
+
+    def test_missingUrl_nothingToRedownload(self, tmp_path):
+        spawned, spawn = self.spawn_recorder()
+        app = link_app(tmp_path)
+
+        started = schedule_redownload(app, "tok1", None, spawn=spawn)
+
+        assert started is False
+        assert spawned == []
+
+    def test_redownload_storesWithOriginalTokenAndFreesBusy(self, tmp_path, monkeypatch):
+        stored = []
+
+        def fake_store(url, download_dir, max_height, limit_bytes, cookies_file=None,
+                       token=None, storage_limit_bytes=None, ydl_factory=None):
+            stored.append((url, token))
+            return token, {}
+
+        monkeypatch.setattr(bot, "store_video", fake_store)
+        app = link_app(tmp_path)
+
+        asyncio.run(bot._redownload(app, "tok1", "https://x/v"))
+
+        assert stored == [("https://x/v", "tok1")]
+        assert app["busy"] == set()
+
+    def test_redownload_failure_freesBusy(self, tmp_path, monkeypatch):
+        def failing_store(*args, **kwargs):
+            raise yt_dlp.utils.DownloadError("boom")
+
+        monkeypatch.setattr(bot, "store_video", failing_store)
+        app = link_app(tmp_path)
+
+        asyncio.run(bot._redownload(app, "tok1", "https://x/v"))
+
+        assert app["busy"] == set()
+
+
+class TestLinkMessage:
+    def test_containsEscapedLinkTitleAndSize(self):
+        entry = {"title": "Видео & <b>", "size": 5 * 1024 * 1024, "filename": "tok1.mp4"}
+
+        text = link_message("https://x/dl/", "tok1", entry)
+
+        assert '<a href="https://x/dl/tok1/tok1.mp4">Видео &amp; &lt;b&gt;</a>' in text
+        assert "5 МБ" in text
+
+    def test_trailingSlashInBaseUrl_normalized(self):
+        entry = {"title": "t", "size": 1024, "filename": "tok1.mp4"}
+
+        assert "https://x/dl/tok1/tok1.mp4" in link_message("https://x/dl//", "tok1", entry)
+
+    def test_missingTitle_fallsBackToVideoWord(self):
+        entry = {"size": 1024, "filename": "tok1.mp4"}
+
+        assert ">видео<" in link_message("https://x/dl", "tok1", entry)
+
+
+def make_link_env(tmp_path, monkeypatch, chat_type=ChatType.PRIVATE, user=None,
+                   base_url="https://x/dl", store_error=None):
+    """Изолированное окружение download_and_link: store_video мокируется."""
+    entry = {"url": "https://x/v", "title": "My video", "filename": "tok1.mp4",
+             "size": 1024, "created": 1.0}
+    stored = []
+
+    def fake_store(*args, **kwargs):
+        stored.append((args, kwargs))
+        if store_error is not None:
+            raise store_error
+        return "tok1", entry
+
+    monkeypatch.setattr(bot, "store_video", fake_store)
+
+    update = MagicMock()
+    update.effective_user = user
+    msg = update.effective_message
+    msg.chat.type = chat_type
+    msg.chat_id = -100
+    msg.delete = AsyncMock()
+    status = MagicMock()
+    status.edit_text = AsyncMock()
+    status.delete = AsyncMock()
+    msg.reply_text = AsyncMock(return_value=status)
+    context = MagicMock()
+    context.bot_data = {
+        "allowed": frozenset(),
+        "semaphore": asyncio.Semaphore(2),
+        "base_url": base_url,
+        "download_dir": tmp_path / "dl",
+        "link_max_height": 1080,
+        "link_limit_bytes": 10**9,
+        "cookies": None,
+        "storage_limit_bytes": 15 * 1024**3,
+    }
+    context.bot.id = 999
+    context.bot.get_chat_member = AsyncMock(
+        return_value=MagicMock(status=ChatMember.ADMINISTRATOR, can_delete_messages=True)
+    )
+    return update, context, msg, status, stored
+
+
+class TestLinkCommand:
+    def test_unlistedUser_deniedWithoutDownload(self, monkeypatch):
+        pipeline = AsyncMock()
+        monkeypatch.setattr(bot, "download_and_link", pipeline)
+        update = make_update(user_id=999)
+        context = make_context(args=["https://x/v"], allowed=frozenset({123}))
+
+        asyncio.run(bot.link_command(update, context))
+
+        update.effective_message.reply_text.assert_awaited_once_with(PRIVATE_DENIED)
+        pipeline.assert_not_awaited()
+
+    def test_noUrl_repliesUsage(self, monkeypatch):
+        pipeline = AsyncMock()
+        monkeypatch.setattr(bot, "download_and_link", pipeline)
+        update = make_update()
+
+        asyncio.run(bot.link_command(update, make_context()))
+
+        update.effective_message.reply_text.assert_awaited_once_with(LINK_USAGE)
+        pipeline.assert_not_awaited()
+
+    def test_urlInArgs_startsLinkPipeline(self, monkeypatch):
+        pipeline = AsyncMock()
+        monkeypatch.setattr(bot, "download_and_link", pipeline)
+        update = make_update()
+        context = make_context(args=["https://x/v"])
+
+        asyncio.run(bot.link_command(update, context))
+
+        pipeline.assert_awaited_once_with(update, context, "https://x/v")
+
+    def test_replyWithLink_startsLinkPipeline(self, monkeypatch):
+        pipeline = AsyncMock()
+        monkeypatch.setattr(bot, "download_and_link", pipeline)
+        update = make_update(replied=replied_message(caption="глянь https://x/v"))
+        context = make_context()
+
+        asyncio.run(bot.link_command(update, context))
+
+        pipeline.assert_awaited_once_with(update, context, "https://x/v")
+
+
+class TestDownloadAndLink:
+    def test_success_repliesLinkAndKeepsNothingSending(self, tmp_path, monkeypatch):
+        update, context, msg, status, stored = make_link_env(tmp_path, monkeypatch)
+
+        asyncio.run(bot.download_and_link(update, context, "https://x/v"))
+
+        assert len(stored) == 1
+        args, kwargs = stored[0]
+        assert args[0] == "https://x/v"
+        assert kwargs == {}
+        text = status.edit_text.await_args.args[0]
+        assert 'href="https://x/dl/tok1/tok1.mp4"' in text
+        assert status.edit_text.await_args.kwargs["parse_mode"] == ParseMode.HTML
+
+    def test_noBaseUrl_disabledBeforeAnyWork(self, tmp_path, monkeypatch):
+        update, context, msg, status, stored = make_link_env(
+            tmp_path, monkeypatch, base_url="")
+
+        asyncio.run(bot.download_and_link(update, context, "https://x/v"))
+
+        msg.reply_text.assert_awaited_once_with(LINK_DISABLED)
+        assert stored == []
+
+    def test_downloadError_reportsFailure(self, tmp_path, monkeypatch):
+        update, context, msg, status, _ = make_link_env(
+            tmp_path, monkeypatch, store_error=yt_dlp.utils.DownloadError("boom"))
+
+        asyncio.run(bot.download_and_link(update, context, "https://x/v"))
+
+        assert "Не удалось скачать видео" in status.edit_text.await_args.args[0]
+
+    def test_fileTooLarge_passesMessage(self, tmp_path, monkeypatch):
+        update, context, msg, status, _ = make_link_env(
+            tmp_path, monkeypatch, store_error=FileTooLargeError("не влезет"))
+
+        asyncio.run(bot.download_and_link(update, context, "https://x/v"))
+
+        status.edit_text.assert_awaited_once_with("не влезет")
+
+    def test_groupWithDeleteRights_removesCommandMessage(self, tmp_path, monkeypatch):
+        user = User(id=123, first_name="Ivan", is_bot=False, username="ivan")
+        update, context, msg, status, _ = make_link_env(
+            tmp_path, monkeypatch, chat_type=ChatType.GROUP, user=user)
+
+        asyncio.run(bot.download_and_link(update, context, "https://x/v"))
+
+        msg.delete.assert_awaited_once()
+
+    def test_privateChat_noCommandDelete(self, tmp_path, monkeypatch):
+        update, context, msg, status, _ = make_link_env(tmp_path, monkeypatch)
+
+        asyncio.run(bot.download_and_link(update, context, "https://x/v"))
+
+        context.bot.get_chat_member.assert_not_awaited()
+        msg.delete.assert_not_awaited()
